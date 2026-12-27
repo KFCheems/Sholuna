@@ -7,6 +7,7 @@ LDFLAGS = $(shell pkg-config --libs $(PKGS)) -lm -lpthread -ldl
 SRCS = \
 	src/theme.c \
 	src/config.c \
+	src/hotkey.c \
 	src/capture.c \
 	src/png_io.c \
 	src/clipboard.c \

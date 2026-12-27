@@ -108,6 +108,9 @@ typedef struct {
     bool filled;
     bool upscale_2x;
     bool beautify;
+    bool hide_toolbar;
+    bool mag_hidden;
+    bool win_detect_disabled;
     ColorFormat color_fmt;
 
     AnnotList annots;
@@ -128,6 +131,7 @@ typedef struct {
 } OverlayState;
 
 static OverlayState g_ov;
+static Rect g_last_sel = {0};
 
 static const Color PALETTE[9] = {
     {0.93, 0.24, 0.24, 1.0},
@@ -148,38 +152,38 @@ static const struct {
     int width;
     const char *tip;
 } TB_DEFS[BTN_COUNT] = {
-    {BTN_SELECT,      false, 26, "选择/移动标注 (V)"},
-    {BTN_RECT,        false, 26, "矩形 (1)"},
-    {BTN_ELLIPSE,     false, 26, "椭圆 (2)"},
-    {BTN_LINE,        false, 26, "直线 (-)"},
-    {BTN_ARROW,       false, 26, "箭头 (3)"},
-    {BTN_PEN,         false, 26, "画笔 (4)"},
-    {BTN_HIGHLIGHTER, false, 26, "荧光笔 (5)"},
-    {BTN_TEXT,        false, 26, "文字 (6)"},
-    {BTN_MOSAIC,      false, 26, "马赛克 (7)"},
-    {BTN_BLUR,        false, 26, "模糊 (8)"},
-    {BTN_SPOTLIGHT,   false, 26, "聚光灯高亮 (S)"},
-    {BTN_MAGNIFIER,   false, 26, "局部放大镜 (M)"},
-    {BTN_NUMBER,      false, 26, "序号 ① (9)"},
-    {BTN_ERASER,      false, 26, "橡皮擦 (0)"},
+    {BTN_SELECT,      false, 26, "选择/移动标注 (Ctrl+E / V)"},
+    {BTN_RECT,        false, 26, "矩形 (Shift+1 / 1)"},
+    {BTN_ELLIPSE,     false, 26, "椭圆 (再按 Shift+1 / 1)"},
+    {BTN_LINE,        false, 26, "直线 (Shift+2 / 2)"},
+    {BTN_ARROW,       false, 26, "箭头 (Shift+3 / 3)"},
+    {BTN_NUMBER,      false, 26, "序号 ① (Shift+4 / 4)"},
+    {BTN_PEN,         false, 26, "画笔 (Shift+5 / 5)"},
+    {BTN_HIGHLIGHTER, false, 26, "荧光笔 (Shift+6 / 6)"},
+    {BTN_MOSAIC,      false, 26, "马赛克 (Shift+7 / 7)"},
+    {BTN_BLUR,        false, 26, "模糊 (再按 Shift+7 / 7)"},
+    {BTN_TEXT,        false, 26, "文字 (Shift+8 / 8)"},
+    {BTN_ERASER,      false, 26, "橡皮擦 (Shift+9 / 9)"},
+    {BTN_SPOTLIGHT,   false, 26, "聚光灯高亮 (Shift+0 / 0)"},
+    {BTN_MAGNIFIER,   false, 26, "局部放大镜 (Shift+= / M)"},
     {BTN_SEP1,        true,   7, NULL},
     {BTN_UNDO,        false, 24, "撤销 (Ctrl+Z)"},
     {BTN_REDO,        false, 24, "重做 (Ctrl+Y)"},
     {BTN_SEP2,        true,   7, NULL},
     {BTN_LONG,        false, 26, "长截图 (L)"},
-    {BTN_RECORD,      false, 26, "录屏 GIF/MP4 (R)"},
-    {BTN_OCR,         false, 30, "OCR 识字 (O)"},
+    {BTN_RECORD,      false, 26, "录屏 GIF/MP4 (G)"},
+    {BTN_OCR,         false, 30, "OCR 识字 (Shift+C / O)"},
     {BTN_TRANSLATE,   false, 26, "AI 翻译 (Ctrl+Q)"},
     {BTN_QR,          false, 26, "识别二维码 (Q)"},
     {BTN_BEAUTIFY,    false, 26, "圆角阴影美化 (B)"},
     {BTN_2X,          false, 26, "2× 超清放大开关"},
     {BTN_SEP3,        true,   7, NULL},
-    {BTN_PIN,         false, 26, "贴图到屏幕 (Tab)"},
-    {BTN_SAVE,        false, 26, "保存 PNG (Ctrl+S)"},
+    {BTN_PIN,         false, 26, "贴图到屏幕 (Tab / Ctrl+T)"},
+    {BTN_SAVE,        false, 26, "保存 PNG (Ctrl+S, 快速 Ctrl+Shift+S)"},
     {BTN_COPY_FILE,   false, 32, "防压缩文件复制 [微信/QQ不糊] (Ctrl+Shift+C)"},
     {BTN_COPY_IMG,    false, 26, "复制无损 PNG 图像 (Ctrl+Alt+C)"},
-    {BTN_DONE,        false, 28, "完成并按默认模式复制 (Enter)"},
-    {BTN_CANCEL,      false, 24, "取消 (Esc)"},
+    {BTN_DONE,        false, 28, "完成并按默认模式复制 (Enter / Ctrl+C)"},
+    {BTN_CANCEL,      false, 24, "取消 (Esc / Ctrl+W)"},
 };
 
 static bool is_draw_tool(ToolType t) {
@@ -403,6 +407,29 @@ static void finish_export(CopyMode mode) {
         clipboard_export_surface(baked, mode, up, NULL, 0);
         cairo_surface_destroy(baked);
     }
+}
+
+static void finish_quick_save(void) {
+    commit_text_entry();
+    if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
+    g_last_sel = g_ov.sel;
+    cairo_surface_t *baked = annot_bake_ex(g_ov.bg, g_ov.sel, &g_ov.annots, g_ov.beautify);
+    bool up = g_ov.upscale_2x;
+    close_overlay();
+    if (!baked) return;
+    cairo_surface_t *out = up ? surface_upscale_2x_crisp(baked) : surface_clone_preserve(baked);
+    int dpi = up ? 192 : 96;
+    cairo_surface_destroy(baked);
+    if (!out) return;
+    config_ensure_dirs(&g_app.cfg);
+    char path[PATH_MAX];
+    make_screenshot_path(path, sizeof(path), g_app.cfg.save_dir, "Sholuna", "png");
+    if (png_save_surface(out, path, g_app.cfg.png_level, dpi)) {
+        history_add(path, cairo_image_surface_get_width(out),
+                    cairo_image_surface_get_height(out), 0);
+        sholuna_notify("Sholuna 快速保存", path);
+    }
+    cairo_surface_destroy(out);
 }
 
 static void finish_save_dialog(void) {
@@ -644,6 +671,7 @@ static void draw_tb_icon(cairo_t *cr, ToolbarBtnId id, double cx, double cy, boo
 }
 
 static void draw_magnifier(cairo_t *cr) {
+    if (g_ov.mag_hidden && g_ov.mode != OVERLAY_COLOR) return;
     if (!g_app.cfg.show_magnifier && g_ov.mode != OVERLAY_COLOR) return;
     if (g_ov.has_sel && g_ov.drag == DRAG_NONE && g_ov.mode != OVERLAY_COLOR) return;
     if (g_ov.drag == DRAG_ANNOT || g_ov.drag == DRAG_MOVE_ANNOT) return;
@@ -757,6 +785,7 @@ static void draw_qr_banner(cairo_t *cr) {
 }
 
 static void draw_toolbar_and_subbar(cairo_t *cr) {
+    if (g_ov.hide_toolbar) { g_ov.tb.visible = false; g_ov.sb.visible = false; return; }
     layout_toolbar();
     if (!g_ov.tb.visible) return;
     cairo_save(cr);
@@ -952,9 +981,10 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         else if (g_ov.mode == OVERLAY_OCR) snprintf(hint, sizeof(hint), "OCR 识字：框选包含文字的区域");
         else if (g_ov.mode == OVERLAY_TRANSLATE) snprintf(hint, sizeof(hint), "AI 翻译：框选需要翻译的区域");
         else if (g_ov.mode == OVERLAY_PIN_LIVE) snprintf(hint, sizeof(hint), "动态窗口贴图：框选需要实时镜像的区域");
+        else if (g_ov.mode == OVERLAY_SNIP_COPY) snprintf(hint, sizeof(hint), "截屏并直接复制：框选区域或单击窗口后立即复制");
         else if (g_ov.mode == OVERLAY_COLOR) snprintf(hint, sizeof(hint), "取色器：点击/按 C 复制色值 · Shift 切换 HEX/RGB/HSL");
-        else if (sn > 1) snprintf(hint, sizeof(hint), "拖动框选/单击窗口 · , / . 切换历史快照 (%d/%d) · Esc 取消", g_ov.snap_idx + 1, sn);
-        else snprintf(hint, sizeof(hint), "拖动框选 / 单击选择窗口 · Shift 切换色值 · C 取色 · 右键/Esc 取消");
+        else if (sn > 1) snprintf(hint, sizeof(hint), "拖动框选/单击窗口 · R 上次区域 · , / . 历史快照 (%d/%d) · Esc 取消", g_ov.snap_idx + 1, sn);
+        else snprintf(hint, sizeof(hint), "拖动框选/单击窗口 · R 上次区域 · WASD 微调 · C 取色 · Alt 放大镜 · Esc 取消");
 
         PangoLayout *lo = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 10");
@@ -1195,7 +1225,10 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
         g_ov.draft.x2 = mx; g_ov.draft.y2 = my;
         if (g_ov.draft.type == TOOL_PEN || g_ov.draft.type == TOOL_HIGHLIGHTER) annot_item_add_pt(&g_ov.draft, mx, my);
     } else {
-        if (!g_ov.has_sel) g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, mx, my, g_ov.screen_bounds);
+        if (!g_ov.has_sel) {
+            if (g_ov.win_detect_disabled) g_ov.hover_win = (Rect){0};
+            else g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, mx, my, g_ov.screen_bounds);
+        }
         int nh = -1;
         if (g_ov.tb.visible && mx >= g_ov.tb.x && mx <= g_ov.tb.x + g_ov.tb.w &&
             my >= g_ov.tb.y && my <= g_ov.tb.y + g_ov.tb.h) {
@@ -1221,6 +1254,8 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
             g_ov.sel = g_ov.hover_win; g_ov.has_sel = true;
         }
         if (g_ov.has_sel) {
+            g_last_sel = g_ov.sel;
+            if (g_ov.mode == OVERLAY_SNIP_COPY) { finish_export(g_app.cfg.copy_mode); return TRUE; }
             if (g_ov.mode == OVERLAY_LONG) { finish_longshot(); return TRUE; }
             if (g_ov.mode == OVERLAY_RECORD) { finish_recorder(); return TRUE; }
             if (g_ov.mode == OVERLAY_OCR) { finish_ocr(); return TRUE; }
@@ -1230,7 +1265,7 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
         }
     } else if (g_ov.drag == DRAG_MOVE_SEL || g_ov.drag == DRAG_RESIZE_SEL) {
         g_ov.drag = DRAG_NONE;
-        if (g_ov.has_sel) run_qr_check();
+        if (g_ov.has_sel) { g_last_sel = g_ov.sel; run_qr_check(); }
     } else if (g_ov.drag == DRAG_MOVE_ANNOT) {
         g_ov.drag = DRAG_NONE;
     } else if (g_ov.drag == DRAG_ANNOT && g_ov.has_draft) {
@@ -1271,34 +1306,84 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         return FALSE;
     }
 
-    if (kv == GDK_KEY_Escape) { close_overlay(); return TRUE; }
+    if (kv == GDK_KEY_Escape || (ctrl && (kv == GDK_KEY_w || kv == GDK_KEY_W))) { close_overlay(); return TRUE; }
     if (kv == GDK_KEY_comma) { switch_snapshot(1); return TRUE; }
     if (kv == GDK_KEY_period) { switch_snapshot(-1); return TRUE; }
-    if (kv == GDK_KEY_Shift_L || kv == GDK_KEY_Shift_R) {
+    if ((kv == GDK_KEY_Shift_L || kv == GDK_KEY_Shift_R) &&
+        (!g_ov.has_sel || g_ov.mode == OVERLAY_COLOR)) {
         g_ov.color_fmt = (ColorFormat)((g_ov.color_fmt + 1) % 3); gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
-    if (!ctrl && !alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
+    if (!ctrl && !shift && (kv == GDK_KEY_Alt_L || kv == GDK_KEY_Alt_R)) {
+        g_ov.mag_hidden = !g_ov.mag_hidden; gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
+    if (!ctrl && alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
+        char pos[64]; snprintf(pos, sizeof(pos), "%d, %d", g_ov.mx, g_ov.my);
+        clipboard_copy_text(pos); sholuna_notify("Sholuna 坐标已复制", pos); return TRUE;
+    }
+    if (!ctrl && !alt && !shift && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
         int r, g, b; get_pixel_rgb(g_ov.bg, g_ov.mx, g_ov.my, &r, &g, &b);
         char cstr[64]; format_color(r, g, b, g_ov.color_fmt, cstr, sizeof(cstr));
         clipboard_copy_text(cstr); sholuna_notify("Sholuna 色值已复制", cstr);
         if (g_ov.mode == OVERLAY_COLOR) close_overlay();
         return TRUE;
     }
+    if (!g_ov.has_sel && !ctrl && !alt && !shift) {
+        int dx = 0, dy = 0;
+        if (kv == GDK_KEY_w || kv == GDK_KEY_W) dy = -1;
+        else if (kv == GDK_KEY_s || kv == GDK_KEY_S) dy = 1;
+        else if (kv == GDK_KEY_a || kv == GDK_KEY_A) dx = -1;
+        else if (kv == GDK_KEY_d || kv == GDK_KEY_D) dx = 1;
+        if (dx != 0 || dy != 0) {
+            Display *dpy = capture_xdisplay();
+            if (dpy) { XWarpPointer(dpy, None, None, 0, 0, 0, 0, dx, dy); XFlush(dpy); }
+            g_ov.mx += dx; g_ov.my += dy;
+            if (g_ov.mx < 0) g_ov.mx = 0;
+            if (g_ov.my < 0) g_ov.my = 0;
+            if (g_ov.mx >= g_ov.screen_bounds.w) g_ov.mx = g_ov.screen_bounds.w - 1;
+            if (g_ov.my >= g_ov.screen_bounds.h) g_ov.my = g_ov.screen_bounds.h - 1;
+            if (!g_ov.win_detect_disabled) g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, g_ov.mx, g_ov.my, g_ov.screen_bounds);
+            gtk_widget_queue_draw(g_ov.area); return TRUE;
+        }
+        if (kv == GDK_KEY_r || kv == GDK_KEY_R) {
+            if (g_last_sel.w >= 4 && g_last_sel.h >= 4) {
+                g_ov.sel = g_last_sel; g_ov.has_sel = true; run_qr_check();
+                gtk_widget_queue_draw(g_ov.area);
+            }
+            return TRUE;
+        }
+    }
     if (ctrl && (kv == GDK_KEY_a || kv == GDK_KEY_A)) {
-        g_ov.sel = g_ov.screen_bounds; g_ov.has_sel = true; run_qr_check(); gtk_widget_queue_draw(g_ov.area); return TRUE;
+        g_ov.sel = g_ov.screen_bounds; g_ov.has_sel = true; g_last_sel = g_ov.sel;
+        run_qr_check(); gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
     if (ctrl && (kv == GDK_KEY_z || kv == GDK_KEY_Z)) {
-        if (shift) annot_redo(&g_ov.annots); else annot_undo(&g_ov.annots);
+        if (shift) annot_clear(&g_ov.annots); else annot_undo(&g_ov.annots);
         gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
     if (ctrl && (kv == GDK_KEY_y || kv == GDK_KEY_Y)) { annot_redo(&g_ov.annots); gtk_widget_queue_draw(g_ov.area); return TRUE; }
+    if (ctrl && (kv == GDK_KEY_e || kv == GDK_KEY_E)) {
+        g_ov.tool = (g_ov.tool == TOOL_SELECT) ? TOOL_NONE : TOOL_SELECT;
+        gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
+    if (ctrl && shift && (kv == GDK_KEY_s || kv == GDK_KEY_S)) { finish_quick_save(); return TRUE; }
     if (ctrl && (kv == GDK_KEY_s || kv == GDK_KEY_S)) { finish_save_dialog(); return TRUE; }
     if (ctrl && (kv == GDK_KEY_q || kv == GDK_KEY_Q)) { finish_translate(); return TRUE; }
     if (ctrl && shift && (kv == GDK_KEY_C || kv == GDK_KEY_c)) { finish_export(COPY_MODE_FILE); return TRUE; }
     if (ctrl && alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) { finish_export(COPY_MODE_IMAGE); return TRUE; }
     if (ctrl && (kv == GDK_KEY_c || kv == GDK_KEY_C)) { finish_export(g_app.cfg.copy_mode); return TRUE; }
+    if (!ctrl && !alt && shift && (kv == GDK_KEY_C || kv == GDK_KEY_c)) { finish_ocr(); return TRUE; }
     if (kv == GDK_KEY_Return || kv == GDK_KEY_KP_Enter) { finish_export(g_app.cfg.copy_mode); return TRUE; }
-    if (kv == GDK_KEY_Tab || (ctrl && (kv == GDK_KEY_t || kv == GDK_KEY_T))) { finish_pin(); return TRUE; }
+    if (ctrl && (kv == GDK_KEY_t || kv == GDK_KEY_T)) { finish_pin(); return TRUE; }
+    if (!ctrl && !alt && kv == GDK_KEY_Tab) {
+        if (g_ov.has_sel) { finish_pin(); return TRUE; }
+        g_ov.win_detect_disabled = !g_ov.win_detect_disabled;
+        g_ov.hover_win = g_ov.win_detect_disabled ? (Rect){0} : capture_find_window_at(&g_ov.win_rects, g_ov.mx, g_ov.my, g_ov.screen_bounds);
+        gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
+    if (g_ov.has_sel && !ctrl && !alt && kv == GDK_KEY_space) {
+        g_ov.hide_toolbar = !g_ov.hide_toolbar;
+        gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
     if (kv == GDK_KEY_Delete && g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
         annot_item_free(&g_ov.annots.items[g_ov.sel_annot_idx]);
         memmove(&g_ov.annots.items[g_ov.sel_annot_idx], &g_ov.annots.items[g_ov.sel_annot_idx + 1],
@@ -1306,31 +1391,57 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         g_ov.annots.count--; g_ov.sel_annot_idx = -1; gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
 
+    /* Selection nudge / shrink (Shift+Arrow) / expand (Ctrl+Arrow) */
+    if (g_ov.has_sel && !alt &&
+        (kv == GDK_KEY_Left || kv == GDK_KEY_Right || kv == GDK_KEY_Up || kv == GDK_KEY_Down)) {
+        if (ctrl && !shift) {
+            if (kv == GDK_KEY_Left && g_ov.sel.x > 0) { g_ov.sel.x--; g_ov.sel.w++; }
+            else if (kv == GDK_KEY_Right && g_ov.sel.x + g_ov.sel.w < g_ov.screen_bounds.w) g_ov.sel.w++;
+            else if (kv == GDK_KEY_Up && g_ov.sel.y > 0) { g_ov.sel.y--; g_ov.sel.h++; }
+            else if (kv == GDK_KEY_Down && g_ov.sel.y + g_ov.sel.h < g_ov.screen_bounds.h) g_ov.sel.h++;
+        } else if (shift && !ctrl) {
+            if (kv == GDK_KEY_Left && g_ov.sel.w > 4) g_ov.sel.w--;
+            else if (kv == GDK_KEY_Right && g_ov.sel.w > 4) { g_ov.sel.x++; g_ov.sel.w--; }
+            else if (kv == GDK_KEY_Up && g_ov.sel.h > 4) g_ov.sel.h--;
+            else if (kv == GDK_KEY_Down && g_ov.sel.h > 4) { g_ov.sel.y++; g_ov.sel.h--; }
+        } else if (!ctrl && !shift) {
+            if (kv == GDK_KEY_Left && g_ov.sel.x > 0) g_ov.sel.x--;
+            else if (kv == GDK_KEY_Right && g_ov.sel.x + g_ov.sel.w < g_ov.screen_bounds.w) g_ov.sel.x++;
+            else if (kv == GDK_KEY_Up && g_ov.sel.y > 0) g_ov.sel.y--;
+            else if (kv == GDK_KEY_Down && g_ov.sel.y + g_ov.sel.h < g_ov.screen_bounds.h) g_ov.sel.y++;
+        }
+        g_last_sel = g_ov.sel;
+        gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
+
     if (g_ov.has_sel && !ctrl && !alt) {
         switch (kv) {
             case GDK_KEY_v: case GDK_KEY_V: g_ov.tool = TOOL_SELECT; break;
-            case GDK_KEY_1: g_ov.tool = TOOL_RECT; break;
-            case GDK_KEY_2: g_ov.tool = TOOL_ELLIPSE; break;
-            case GDK_KEY_minus: g_ov.tool = TOOL_LINE; break;
-            case GDK_KEY_3: g_ov.tool = TOOL_ARROW; break;
-            case GDK_KEY_4: g_ov.tool = TOOL_PEN; break;
-            case GDK_KEY_5: g_ov.tool = TOOL_HIGHLIGHTER; break;
-            case GDK_KEY_6: g_ov.tool = TOOL_TEXT; break;
-            case GDK_KEY_7: g_ov.tool = TOOL_MOSAIC; break;
-            case GDK_KEY_8: g_ov.tool = TOOL_BLUR; break;
-            case GDK_KEY_s: case GDK_KEY_S: g_ov.tool = TOOL_SPOTLIGHT; break;
-            case GDK_KEY_m: case GDK_KEY_M: g_ov.tool = TOOL_MAGNIFIER; break;
-            case GDK_KEY_9: g_ov.tool = TOOL_NUMBER; break;
-            case GDK_KEY_0: g_ov.tool = TOOL_ERASER; break;
+            case GDK_KEY_exclam: case GDK_KEY_1:
+                g_ov.tool = (g_ov.tool == TOOL_RECT) ? TOOL_ELLIPSE : TOOL_RECT; break;
+            case GDK_KEY_at: case GDK_KEY_2: g_ov.tool = TOOL_LINE; break;
+            case GDK_KEY_numbersign: case GDK_KEY_3: g_ov.tool = TOOL_ARROW; break;
+            case GDK_KEY_dollar: case GDK_KEY_4: g_ov.tool = TOOL_NUMBER; break;
+            case GDK_KEY_percent: case GDK_KEY_5: g_ov.tool = TOOL_PEN; break;
+            case GDK_KEY_asciicircum: case GDK_KEY_6: g_ov.tool = TOOL_HIGHLIGHTER; break;
+            case GDK_KEY_ampersand: case GDK_KEY_7:
+                g_ov.tool = (g_ov.tool == TOOL_MOSAIC) ? TOOL_BLUR : TOOL_MOSAIC; break;
+            case GDK_KEY_asterisk: case GDK_KEY_8: g_ov.tool = TOOL_TEXT; break;
+            case GDK_KEY_parenleft: case GDK_KEY_9: g_ov.tool = TOOL_ERASER; break;
+            case GDK_KEY_parenright: case GDK_KEY_0: g_ov.tool = TOOL_SPOTLIGHT; break;
+            case GDK_KEY_plus: case GDK_KEY_m: case GDK_KEY_M: g_ov.tool = TOOL_MAGNIFIER; break;
+            case GDK_KEY_equal:
+                if (shift) g_ov.tool = TOOL_MAGNIFIER;
+                else { g_ov.thickness = fmin(14.0, g_ov.thickness + 1.0); g_ov.font_size = g_ov.font_size < 48 ? g_ov.font_size + 2 : 48; }
+                break;
+            case GDK_KEY_minus:
+                g_ov.thickness = fmax(1.0, g_ov.thickness - 1.0); g_ov.font_size = g_ov.font_size > 10 ? g_ov.font_size - 2 : 10;
+                break;
             case GDK_KEY_b: case GDK_KEY_B: g_ov.beautify = !g_ov.beautify; break;
             case GDK_KEY_q: case GDK_KEY_Q: finish_qr_action(); return TRUE;
             case GDK_KEY_l: case GDK_KEY_L: finish_longshot(); return TRUE;
-            case GDK_KEY_r: case GDK_KEY_R: finish_recorder(); return TRUE;
+            case GDK_KEY_g: case GDK_KEY_G: finish_recorder(); return TRUE;
             case GDK_KEY_o: case GDK_KEY_O: finish_ocr(); return TRUE;
-            case GDK_KEY_Left:  if (shift) g_ov.sel.w = g_ov.sel.w > 4 ? g_ov.sel.w - 1 : 4; else if (g_ov.sel.x > 0) g_ov.sel.x--; break;
-            case GDK_KEY_Right: if (shift) g_ov.sel.w = g_ov.sel.x + g_ov.sel.w < g_ov.screen_bounds.w ? g_ov.sel.w + 1 : g_ov.sel.w; else if (g_ov.sel.x + g_ov.sel.w < g_ov.screen_bounds.w) g_ov.sel.x++; break;
-            case GDK_KEY_Up:    if (shift) g_ov.sel.h = g_ov.sel.h > 4 ? g_ov.sel.h - 1 : 4; else if (g_ov.sel.y > 0) g_ov.sel.y--; break;
-            case GDK_KEY_Down:  if (shift) g_ov.sel.h = g_ov.sel.y + g_ov.sel.h < g_ov.screen_bounds.h ? g_ov.sel.h + 1 : g_ov.sel.h; else if (g_ov.sel.y + g_ov.sel.h < g_ov.screen_bounds.h) g_ov.sel.y++; break;
             default: return FALSE;
         }
         gtk_widget_queue_draw(g_ov.area);

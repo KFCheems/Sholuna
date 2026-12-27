@@ -13,10 +13,12 @@ static AppIndicator *g_ind = NULL;
 static GtkWidget *g_menu = NULL;
 
 static void on_snip(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_SNIP); }
+static void on_snip_copy(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_SNIP_COPY); }
 static void on_delay3(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start_delayed(3); }
 static void on_delay5(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start_delayed(5); }
 static void on_pin_cb(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_create_from_clipboard(); }
 static void on_restore_pin(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_restore_last(); }
+static void on_close_pins(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_close_all_to_trash(); }
 static void on_live_pin(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_PIN_LIVE); }
 static void on_long(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_LONG); }
 static void on_rec(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_RECORD); }
@@ -27,6 +29,16 @@ static void on_toggle_pins(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_to
 static void on_unclick(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_disable_all_clickthrough(); }
 static void on_prefs(GtkMenuItem *m, gpointer d) { (void)m;(void)d; tray_show_preferences(); }
 static void on_quit(GtkMenuItem *m, gpointer d) { (void)m;(void)d; gtk_main_quit(); }
+
+static void on_hotkeys_toggled(GtkCheckMenuItem *mi, gpointer d) {
+    (void)d;
+    bool on = gtk_check_menu_item_get_active(mi);
+    if (g_app.cfg.hotkeys_enabled != on) {
+        g_app.cfg.hotkeys_enabled = on;
+        config_save(&g_app.cfg);
+        hotkey_reload();
+    }
+}
 
 static void on_ball_toggled(GtkCheckMenuItem *mi, gpointer d) {
     (void)d;
@@ -62,33 +74,41 @@ static void on_hist_copy_img(GtkMenuItem *m, gpointer d) {
     if (s) { clipboard_copy_image(s, g_app.cfg.png_level, 96); cairo_surface_destroy(s); sholuna_notify("Sholuna 无损复制", "已复制历史无损 PNG 图像"); }
 }
 
+static void add_hk_menu_item(GtkWidget *menu, const char *name, const char *hk, GCallback cb) {
+    char lbl[160];
+    if (hk && *hk) snprintf(lbl, sizeof(lbl), "%s (%s)", name, hk);
+    else snprintf(lbl, sizeof(lbl), "%s", name);
+    GtkWidget *mi = gtk_menu_item_new_with_label(lbl);
+    g_signal_connect(mi, "activate", cb, NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+}
+
 void tray_rebuild_menu(void) {
     if (!g_ind) return;
     GtkWidget *menu = gtk_menu_new();
-    const struct { const char *lbl; GCallback cb; } items[] = {
-        {"截图 (Ctrl+Alt+S / Print)",      G_CALLBACK(on_snip)},
-        {"延时截图 (3秒)",                  G_CALLBACK(on_delay3)},
-        {"延时截图 (5秒)",                  G_CALLBACK(on_delay5)},
-        {NULL, NULL},
-        {"贴图剪贴板 (Ctrl+Alt+V)",         G_CALLBACK(on_pin_cb)},
-        {"还原上次关闭贴图 (Ctrl+Alt+B)",   G_CALLBACK(on_restore_pin)},
-        {"动态窗口贴图 (5 FPS)",            G_CALLBACK(on_live_pin)},
-        {NULL, NULL},
-        {"长截图 (Shift+Print)",            G_CALLBACK(on_long)},
-        {"录屏 GIF/MP4 (Ctrl+Alt+G)",       G_CALLBACK(on_rec)},
-        {"区域 OCR 识字 (Ctrl+Alt+O)",      G_CALLBACK(on_ocr)},
-        {"AI 截图翻译 (Ctrl+Alt+Q)",        G_CALLBACK(on_tr)},
-        {"取色器",                          G_CALLBACK(on_color)},
-        {NULL, NULL},
-        {"显示/隐藏全部贴图 (Ctrl+Alt+H)",  G_CALLBACK(on_toggle_pins)},
-        {"取消全部鼠标穿透",                G_CALLBACK(on_unclick)},
-    };
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        if (!items[i].lbl) { gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new()); continue; }
-        GtkWidget *mi = gtk_menu_item_new_with_label(items[i].lbl);
-        g_signal_connect(mi, "activate", items[i].cb, NULL);
-        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
-    }
+    add_hk_menu_item(menu, "截图", g_app.cfg.hk_snip, G_CALLBACK(on_snip));
+    add_hk_menu_item(menu, "截屏并直接复制", g_app.cfg.hk_snip_copy, G_CALLBACK(on_snip_copy));
+    add_hk_menu_item(menu, "延时截图 (3秒)", g_app.cfg.hk_delay, G_CALLBACK(on_delay3));
+    add_hk_menu_item(menu, "延时截图 (5秒)", NULL, G_CALLBACK(on_delay5));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    add_hk_menu_item(menu, "贴图剪贴板", g_app.cfg.hk_pin, G_CALLBACK(on_pin_cb));
+    add_hk_menu_item(menu, "还原上次关闭贴图", g_app.cfg.hk_restore_pin, G_CALLBACK(on_restore_pin));
+    add_hk_menu_item(menu, "关闭全部贴图", g_app.cfg.hk_close_pins, G_CALLBACK(on_close_pins));
+    add_hk_menu_item(menu, "动态窗口贴图 (5 FPS)", NULL, G_CALLBACK(on_live_pin));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    add_hk_menu_item(menu, "长截图", "Shift+Print", G_CALLBACK(on_long));
+    add_hk_menu_item(menu, "录屏 GIF/MP4", g_app.cfg.hk_record, G_CALLBACK(on_rec));
+    add_hk_menu_item(menu, "区域 OCR 识字", g_app.cfg.hk_ocr, G_CALLBACK(on_ocr));
+    add_hk_menu_item(menu, "AI 截图翻译", g_app.cfg.hk_translate, G_CALLBACK(on_tr));
+    add_hk_menu_item(menu, "取色器", NULL, G_CALLBACK(on_color));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    add_hk_menu_item(menu, "显示/隐藏全部贴图", g_app.cfg.hk_toggle_pins, G_CALLBACK(on_toggle_pins));
+    add_hk_menu_item(menu, "取消全部鼠标穿透", NULL, G_CALLBACK(on_unclick));
+
+    GtkWidget *chk_hk = gtk_check_menu_item_new_with_label("启用全局快捷键");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(chk_hk), g_app.cfg.hotkeys_enabled);
+    g_signal_connect(chk_hk, "toggled", G_CALLBACK(on_hotkeys_toggled), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), chk_hk);
 
     GtkWidget *chk_ball = gtk_check_menu_item_new_with_label("桌面悬浮球");
     gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(chk_ball), g_app.cfg.show_float_ball);
@@ -169,7 +189,41 @@ typedef struct {
     GtkWidget *k_thumb, *k_pocr, *k_pshd;
     GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *s_siv;
     GtkWidget *e_url, *e_model, *e_key, *e_lang;
+    GtkWidget *k_hk_en, *e_hk[HK_COUNT];
 } PrefsUi;
+
+static const char *HK_LABELS[HK_COUNT] = {
+    "截图:", "延时截图:", "截屏并直接复制:", "贴图剪贴板:", "还原关闭贴图:",
+    "关闭全部贴图:", "显示/隐藏贴图:", "区域 OCR:", "区域录屏:", "AI 截图翻译:"
+};
+static const char *HK_DEFAULTS[HK_COUNT] = {
+    "Ctrl+1", "Alt+1", "Ctrl+Alt+1", "Ctrl+2", "Ctrl+3",
+    "Alt+2", "Ctrl+Shift+2", "Ctrl+Alt+O", "Ctrl+Alt+G", "Ctrl+Alt+Q"
+};
+
+static char *cfg_hk_ptr(PixConfig *c, int i) {
+    switch (i) {
+        case HK_SNIP:        return c->hk_snip;
+        case HK_DELAY:       return c->hk_delay;
+        case HK_SNIP_COPY:   return c->hk_snip_copy;
+        case HK_PIN:         return c->hk_pin;
+        case HK_RESTORE_PIN: return c->hk_restore_pin;
+        case HK_CLOSE_PINS:  return c->hk_close_pins;
+        case HK_TOGGLE_PINS: return c->hk_toggle_pins;
+        case HK_OCR:         return c->hk_ocr;
+        case HK_RECORD:      return c->hk_record;
+        case HK_TRANSLATE:   return c->hk_translate;
+        default:             return c->hk_snip;
+    }
+}
+
+static void prefs_reset_hks_cb(GtkButton *b, gpointer d) {
+    (void)b; PrefsUi *ui = (PrefsUi *)d;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui->k_hk_en), TRUE);
+    for (int i = 0; i < HK_COUNT; i++) {
+        gtk_entry_set_text(GTK_ENTRY(ui->e_hk[i]), HK_DEFAULTS[i]);
+    }
+}
 
 static void prefs_browse_cb(GtkButton *b, gpointer d) {
     (void)b; PrefsUi *ui = (PrefsUi *)d;
@@ -208,9 +262,9 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 2.0 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 2.1 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
-    gtk_window_set_default_size(GTK_WINDOW(dlg), 680, 440);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 700, 500);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
     ui.dlg = dlg;
 
@@ -366,23 +420,46 @@ void tray_show_preferences(void) {
     gtk_stack_add_titled(GTK_STACK(stack), p5, "ai", "OCR 与 AI 翻译");
 
     /* Tab 6: 快捷键 */
-    GtkWidget *p6 = make_page("全局快捷键一览");
+    GtkWidget *p6 = make_page("全局快捷键 (原生 X11 XGrabKey)");
+    ui.k_hk_en = gtk_check_button_new_with_label("启用全局快捷键（留空表示不绑定）");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_hk_en), g_app.cfg.hotkeys_enabled);
+    gtk_box_pack_start(GTK_BOX(p6), ui.k_hk_en, FALSE, FALSE, 0);
+
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    for (int i = 0; i < HK_COUNT; i++) {
+        GtkWidget *lbl = gtk_label_new(HK_LABELS[i]);
+        gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+        ui.e_hk[i] = gtk_entry_new();
+        gtk_entry_set_width_chars(GTK_ENTRY(ui.e_hk[i]), 16);
+        gtk_entry_set_text(GTK_ENTRY(ui.e_hk[i]), cfg_hk_ptr(&g_app.cfg, i));
+        bool ok = hotkey_is_grabbed((HotkeyAction)i);
+        const char *spec = cfg_hk_ptr(&g_app.cfg, i);
+        GtkWidget *st = gtk_label_new((spec && *spec) ? (ok ? "✓" : "⚠") : "—");
+        int col = (i >= 5) ? 3 : 0;
+        int row = i % 5;
+        gtk_grid_attach(GTK_GRID(grid), lbl, col, row, 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), ui.e_hk[i], col + 1, row, 1, 1);
+        gtk_grid_attach(GTK_GRID(grid), st, col + 2, row, 1, 1);
+    }
+    gtk_box_pack_start(GTK_BOX(p6), grid, FALSE, FALSE, 2);
+
+    GtkWidget *btn_reset = gtk_button_new_with_label("恢复默认 (Ctrl+1/2/3)");
+    gtk_widget_set_halign(btn_reset, GTK_ALIGN_START);
+    g_signal_connect(btn_reset, "clicked", G_CALLBACK(prefs_reset_hks_cb), &ui);
+    gtk_box_pack_start(GTK_BOX(p6), btn_reset, FALSE, FALSE, 2);
+
     const char *keys_txt =
-        "Ctrl+Alt+S / Print     区域 / 窗口无损截图\n"
-        "Ctrl+Alt+V             剪贴板贴图 (图片 / 文本 / HEX 色卡)\n"
-        "Ctrl+Alt+B             还原上次关闭的贴图\n"
-        "Shift+Print            长截图 (自动滚动 + 回滚自动裁剪)\n"
-        "Ctrl+Alt+G / Alt+Print 区域录屏 (GIF / MP4 / WebP + 剪裁)\n"
-        "Ctrl+Alt+O             区域离线 OCR 识字\n"
-        "Ctrl+Alt+Q             AI 截图翻译 (对照 + 原位替换贴图)\n"
-        "Ctrl+Alt+H             显示 / 隐藏全部贴图\n\n"
-        "截图内快捷键：\n"
-        "V 选择移动  1 矩形  2 椭圆  - 直线  3 箭头  4 画笔  5 荧光\n"
-        "6 文字  7 马赛克  8 模糊  S 聚光灯  M 放大镜  9 序号  0 橡皮\n"
-        "B 圆角阴影美化  Q 二维码  , / . 历史快照  Ctrl+Shift+C 防压缩复制";
+        "截图内：Shift+1 矩形/椭圆  Shift+2 直线  Shift+3 箭头  Shift+4 序号  Shift+5 画笔  Shift+6 荧光\n"
+        "Shift+7 马赛克/模糊  Shift+8 文字  Shift+9 橡皮  Shift+0 聚光灯  Shift+= 放大镜  Space 隐藏工具栏\n"
+        "L 长截图  G 录屏  Shift+C OCR  Ctrl+T 贴图  Ctrl+Shift+S 快存  Ctrl+Shift+Z 清空标注  R 上次区域\n"
+        "贴图内：1/2 旋转  3/4 翻转  5 灰度  6 反色  7/8 亮度  0 重置  R 缩略图  L 锁定  H 隐标注  Y 阴影  V 隐其他  Tab 切换  Ctrl+D 销毁";
     GtkWidget *kl = gtk_label_new(keys_txt);
+    gtk_label_set_line_wrap(GTK_LABEL(kl), TRUE);
     gtk_widget_set_halign(kl, GTK_ALIGN_START);
-    gtk_box_pack_start(GTK_BOX(p6), kl, FALSE, FALSE, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(kl), "sholuna-dim");
+    gtk_box_pack_start(GTK_BOX(p6), kl, FALSE, FALSE, 4);
     gtk_stack_add_titled(GTK_STACK(stack), p6, "keys", "快捷键");
 
     gtk_widget_show_all(dlg);
@@ -415,13 +492,18 @@ void tray_show_preferences(void) {
         snprintf(g_app.cfg.ai_model, sizeof(g_app.cfg.ai_model), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_model)));
         snprintf(g_app.cfg.ai_api_key, sizeof(g_app.cfg.ai_api_key), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_key)));
         snprintf(g_app.cfg.ai_target_lang, sizeof(g_app.cfg.ai_target_lang), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_lang)));
+        g_app.cfg.hotkeys_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_hk_en));
+        for (int i = 0; i < HK_COUNT; i++) {
+            snprintf(cfg_hk_ptr(&g_app.cfg, i), 64, "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_hk[i])));
+        }
 
         config_ensure_dirs(&g_app.cfg);
         config_save(&g_app.cfg);
+        hotkey_reload();
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 2.0", "偏好设置已保存");
+        sholuna_notify("Sholuna 2.1", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -432,7 +514,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 2.0 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 2.1 高清无损截图贴图");
     tray_rebuild_menu();
 }
 

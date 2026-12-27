@@ -10,7 +10,8 @@
 
 ## Why `Sholuna`?
 
-- **~226 KB stripped native ELF binary** (`gcc -O2 -s`), **~28 MB idle RSS** — zero Python, zero Electron, zero Qt runtime bloat.
+- **~230 KB stripped native ELF binary** (`gcc -O2 -s`), **~28 MB idle RSS** — zero Python, zero Electron, zero Qt runtime bloat.
+- **Native X11 `XGrabKey` global hotkeys**: Built directly into `sholuna daemon` (no `xbindkeys` required), editable from Preferences → 快捷键 or `~/.config/sholuna/config.ini`.
 - **Solves blurry chat pastes (WeChat / QQ / Feishu)**: In default `COPY_MODE_FILE` mode, the clipboard advertises **only** `text/uri-list` and `x-special/gnome-copied-files` (intentionally omitting `image/png`), forcing Electron/Qt chat apps to paste the **lossless `.png` file** instead of re-encoding an inline bitmap into blurry JPEG.
 - **Bit-exact lossless capture**: Direct X11 `MIT-SHM` framebuffer capture encoded with `libpng` (8-bit RGB or un-premultiplied 32-bit RGBA with `sRGB` and `pHYs` DPI metadata).
 
@@ -20,16 +21,17 @@
 
 | Module | Capabilities |
 | :--- | :--- |
-| **Smart Capture** | MIT-SHM X11 root capture, `_NET_CLIENT_LIST_STACKING` window & subwindow auto-highlight, 8-handle resize, 1px arrow-key nudge, delayed countdown (`sholuna delay`), 5-frame fullscreen snapshot history (`,` / `.`) |
-| **Magnifier & Color Picker** | 11×11 nearest-neighbor 12× pixel loupe, live `HEX` / `RGB` / `HSL` (`Shift` cycles, `C` copies) |
+| **Native Global Hotkeys** | Built-in X11 `XGrabKey` daemon (`src/hotkey.c`), handles Lock/NumLock masks, conflict detection & live reload from Preferences |
+| **Smart Capture** | MIT-SHM X11 root capture, `_NET_CLIENT_LIST_STACKING` window & subwindow auto-highlight (`Tab` toggles), 8-handle resize, `W/A/S/D` 1px cursor nudge, Arrow move / `Shift` shrink / `Ctrl` expand, `R` repeat last region, delayed countdown (`sholuna delay`), 5-frame fullscreen snapshot history (`,` / `.`) |
+| **Magnifier & Color Picker** | 11×11 nearest-neighbor 12× pixel loupe (`Alt` toggles), live `HEX` / `RGB` / `HSL` (`Shift` cycles, `C` copies color, `Alt+C` copies coordinates) |
 | **Beautify & 2× Upscale** | One-click rounded corners + 3-pass Gaussian drop shadow (`B`) with transparent RGBA PNG export or gradient backdrop; native separable **Lanczos-3 + unsharp mask** 2× crisp upscale (192 DPI) |
-| **14 Vector Annotations** | Select/Move (`V`), Rect (`1`), Ellipse (`2`), Line (`-`), Arrow (`3`), Pen (`4`), Highlighter (`5`), Text with Fcitx5/IME (`6`), Mosaic (`7`), Gaussian Box Blur (`8`), **Spotlight** (`S`), **Magnifier Callout** (`M`), Auto-Number ① (`9`), Eraser (`0`), Undo/Redo, `Delete` |
-| **Floating Pin (`贴图`)** | **Direct text selection on Pin** via background TSV OCR (I-beam cursor, highlight & `Ctrl+C` selected text), soft rounded RGBA drop shadow, wheel zoom (`10%–500%`), `Ctrl+wheel` opacity, rotate/flip, double-click thumbnail, click-through (`X`), hide others, **Trash restore** (`Ctrl+Alt+B`), **5 FPS live region mirror pin**, `Shift+Drag` lossless PNG file drag-out, drag-in local images, in-place annotation (`E`) |
+| **14 Vector Annotations** | Select/Move (`Ctrl+E` / `V`), Rect/Ellipse (`Shift+1` / `1`), Line (`Shift+2` / `2`), Arrow (`Shift+3` / `3`), Auto-Number ① (`Shift+4` / `4`), Pen (`Shift+5` / `5`), Highlighter (`Shift+6` / `6`), Mosaic/Blur (`Shift+7` / `7`), Text with Fcitx5/IME (`Shift+8` / `8`), Eraser (`Shift+9` / `9`), Spotlight (`Shift+0` / `0`), Magnifier Callout (`Shift+=` / `M`), `Ctrl+Z/Y`, `Ctrl+Shift+Z` Clear All, `Delete` |
+| **Floating Pin (`贴图`)** | **Direct text selection on Pin** via background TSV OCR (I-beam cursor, highlight & `Ctrl+C`), soft rounded RGBA drop shadow (`Y`), wheel zoom (`10%–500%`, `=`/`-`), `Ctrl+wheel` opacity, `1/2` rotate ±90°, `3/4` flip H/V, `5` grayscale, `6` invert, `7/8` brightness ±10%, `0` reset, `R`/double-click thumbnail, `L` lock, `H` hide marks, `V` hide others, `Tab` switch pin, `X` click-through, `Ctrl+V` replace from clipboard, `Ctrl+D`/`Shift+Esc` permanent destroy, Trash restore (`Ctrl+3`), **5 FPS live region mirror pin**, `Shift+Drag` lossless PNG file drag-out, drag-in local images, in-place annotation (`Space`/`E`) |
 | **Pure-C QR Decoder** | Zero external deps (`src/qr.c`): integral-image adaptive threshold, `1:1:3:1:1` finder detection, 8×8 homography, BCH(15,5) format correction, ISO/IEC 18004 Versions 1–10 block de-interleaving & **GF(256) Reed-Solomon** ECC (Byte/UTF-8, Alphanumeric, Numeric). Auto-shows Copy/Open banner after selection |
-| **Scrolling Long Screenshot** | Dynamic static header/footer lock, 2-stage signature + RGB SAD stitching, **scroll-back auto-trim**, live 160px side preview strip, auto-scroll (`XTest`) + manual scroll |
+| **Scrolling Long Screenshot** | Dynamic static header/footer lock, 2-stage signature + RGB SAD stitching, **scroll-back auto-trim**, live 160px side preview strip, auto-scroll (`A` / `XTest`) + manual scroll, `Space`/`Enter` finish |
 | **Area Screen Recorder** | Lossless temp `.mkv` capture via `ffmpeg x11grab`, **XInput2** live keystroke pill & mouse click ripples, **post-record preview & start/end trim window**, exports palette-optimized **GIF**, **H.264 MP4**, **lossless RGB MP4**, or **animated WebP** and auto-copies as lossless file URI |
 | **Offline OCR & AI Translate** | `tesseract chi_sim+eng` (`--oem 1 --dpi 300`) with 3× upscale for small UI text + TSV word bounding boxes; OpenAI-compatible AI translation (`Ctrl+Q`) with editable dialog and **in-place background-sampled overlay Pin** |
-| **System UI** | Ayatana AppIndicator tray menu, screenshot history submenu, optional draggable **44×44 quick-capture floating ball** (`sholuna ball`), unified dark-frosted GTK3 CSS theme, 6-tab sidebar Preferences |
+| **System UI** | Ayatana AppIndicator tray menu, screenshot history submenu, optional draggable **44×44 quick-capture floating ball** (`sholuna ball`), unified dark-frosted GTK3 CSS theme, 6-tab sidebar Preferences with editable hotkeys |
 
 ---
 
@@ -75,43 +77,52 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # Runs 7/7 built-in automated self-tests
+make test       # Runs 8/8 built-in automated self-tests
 make install    # Installs binary, icon & desktop entry to ~/.local
 ```
 
-Start the background tray + clipboard IPC daemon:
+Start the background tray + native X11 hotkey + IPC daemon:
 ```bash
 sholuna daemon
 ```
 
 ---
 
-## CLI Usage & Recommended Hotkeys
+## CLI Usage & Default Hotkeys
 
 ```bash
-sholuna snip | delay [sec] | pin | restore-pin | pin-window
+sholuna snip | snip-copy | delay [sec] | pin | restore-pin | pin-window
 sholuna long | record | ocr | translate | color | ball
-sholuna toggle-pins | unclickthrough | quit
+sholuna close-pins | toggle-pins | toggle-hotkeys | unclickthrough | quit
 sholuna full [--file|--image|--both] [--2x] [--beautify] [output.png]
 sholuna copy-file <path>      # Anti-compression file URI only (no image/png)
 sholuna copy-image <path>     # Lossless PNG image bytes
 sholuna --self-test
 ```
 
-Suggested bindings (e.g., via `xbindkeys` or DE shortcuts):
+Default global hotkeys (grabbed natively by `sholuna daemon` via X11 `XGrabKey`; editable in Preferences → 快捷键):
 
-| Shortcut | Command | Action |
-| :--- | :--- | :--- |
-| `Ctrl+Alt+S` / `Print` | `sholuna snip` | Lossless capture (anti-compression default) |
-| `Ctrl+Alt+V` | `sholuna pin` | Pin clipboard image / text / HEX color card |
-| `Ctrl+Alt+B` | `sholuna restore-pin` | Restore last closed pin |
-| `Shift+Print` | `sholuna long` | Scrolling long screenshot |
-| `Ctrl+Alt+G` / `Alt+Print` | `sholuna record` | Area GIF/MP4/WebP recorder |
-| `Ctrl+Alt+O` | `sholuna ocr` | Offline Chinese + English OCR |
-| `Ctrl+Alt+Q` | `sholuna translate` | AI screenshot translation (+ in-place pin) |
-| `Ctrl+Alt+H` | `sholuna toggle-pins` | Toggle visibility of all pins |
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+1` | Interactive lossless screenshot (anti-compression default) |
+| `Alt+1` | Delayed screenshot (default 3s) |
+| `Ctrl+Alt+1` | Capture & immediately copy |
+| `Ctrl+2` | Pin clipboard image / text / HEX color card |
+| `Ctrl+3` | Restore last closed pin |
+| `Alt+2` | Close all unlocked pins (to restore trash) |
+| `Ctrl+Shift+2` | Show / hide all floating pins |
+| `Ctrl+Alt+O` | Area offline Chinese + English OCR |
+| `Ctrl+Alt+G` | Area GIF / MP4 / WebP recorder |
+| `Ctrl+Alt+Q` | AI screenshot translation (+ in-place pin) |
 
-Inside capture overlay: `V` Select/Move, `1` Rect, `2` Ellipse, `-` Line, `3` Arrow, `4` Pen, `5` Highlighter, `6` Text, `7` Mosaic, `8` Blur, `S` Spotlight, `M` Magnifier, `9` Number, `0` Eraser, `B` Beautify, `Q` QR, `,`/`.` Snapshot history, `Tab` Pin, `Ctrl+S` Save, `Ctrl+Shift+C` Anti-compress file copy, `Ctrl+Alt+C` PNG image copy, `Enter` Done, `Esc` Cancel.
+Inside capture overlay:
+- **Tools**: `Ctrl+E`/`V` Select/Move, `Shift+1`/`1` Rect↔Ellipse, `Shift+2`/`2` Line, `Shift+3`/`3` Arrow, `Shift+4`/`4` Number, `Shift+5`/`5` Pen, `Shift+6`/`6` Highlighter, `Shift+7`/`7` Mosaic↔Blur, `Shift+8`/`8` Text, `Shift+9`/`9` Eraser, `Shift+0`/`0` Spotlight, `Shift+=`/`M` Magnifier.
+- **Actions**: `L` Longshot, `G` Record, `Shift+C`/`O` OCR, `Ctrl+Q` AI Translate, `Q` QR, `B` Beautify, `Tab`/`Ctrl+T` Pin, `Ctrl+S` Save, `Ctrl+Shift+S` Quick Save, `Ctrl+C`/`Enter` Copy, `Ctrl+Shift+C` Anti-compress file copy, `Ctrl+Alt+C` PNG image copy, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` Undo/Redo/Clear, `Space` Hide/Show toolbar, `Esc`/`Ctrl+W` Cancel.
+- **Precision**: `W/A/S/D` 1px cursor nudge (before select), `R` repeat last region, `Tab` toggle window detect (before select), Arrow move / `Shift+Arrow` shrink / `Ctrl+Arrow` expand, `,`/`.` snapshot history, `Alt` toggle loupe, `Shift` cycle color format, `C` copy color, `Alt+C` copy coords.
+
+Inside floating Pin:
+- **Transforms**: `1`/`2` rotate ±90°, `3`/`4` flip H/V, `5` grayscale, `6` invert, `7`/`8` brightness ±10%, `0` reset, `=`/`-` zoom ±10%, Arrow move 1px.
+- **State**: `Space`/`E` annotate, `R`/double-click thumbnail, `L` lock, `H` hide marks, `Y` shadow, `V` hide other pins, `Tab` switch pin, `X` click-through, `Ctrl+V` replace from clipboard, `Ctrl+Shift+S` quick save, `Ctrl+Shift+P` preferences, `Esc`/`Ctrl+W` close to trash, `Ctrl+D`/`Shift+Esc`/`Delete` permanently destroy.
 
 ---
 
@@ -120,7 +131,8 @@ Inside capture overlay: `V` Select/Move, `1` Rect, `2` Ellipse, `-` Line, `3` Ar
 ```text
 src/
 ├── sholuna.h      # Shared types, config struct, module APIs
-├── main.c         # Unix-socket IPC daemon, CLI & 7-part --self-test suite
+├── main.c         # Unix-socket IPC daemon, CLI & 8-part --self-test suite
+├── hotkey.c       # Native X11 XGrabKey global hotkey engine (zero xbindkeys)
 ├── theme.c        # Unified dark-frosted GTK3 CSS & draggable quick-capture ball
 ├── config.c       # Atomic INI config loader/saver & capture history manager
 ├── capture.c      # MIT-SHM X11 capture, window rect probing & 5-frame snapshot ring
@@ -131,10 +143,10 @@ src/
 ├── ocr.c          # Tesseract LSTM wrapper with 3× small-text upscale & TSV word boxes
 ├── translate.c    # OpenAI-compatible AI translate + in-place background-sampled Pin
 ├── overlay.c      # Fullscreen capture overlay, loupe, QR banner, toolbar & countdown
-├── pin.c          # Floating pins: direct OCR text selection, trash, live 5 FPS mirror
+├── pin.c          # Floating pins: direct OCR text selection, filters, trash, live 5 FPS mirror
 ├── longshot.c     # Scrolling stitcher (+ scroll-back trim) & side thumbnail preview
 ├── recorder.c     # ffmpeg x11grab + XInput2 keymouse FX + post-record trim dialog
-└── tray.c         # Ayatana AppIndicator tray & 6-tab sidebar Preferences UI
+└── tray.c         # Ayatana AppIndicator tray & 6-tab sidebar Preferences (editable hotkeys)
 ```
 
 ## License

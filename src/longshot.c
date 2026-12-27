@@ -421,6 +421,19 @@ static void ls_finish_cb(GtkButton *b, gpointer d) {
 
 static void ls_cancel_cb(GtkButton *b, gpointer d) { (void)b; (void)d; ls_cleanup(); }
 
+static gboolean ls_key_cb(GtkWidget *w, GdkEventKey *ev, gpointer d) {
+    (void)w; (void)d;
+    guint kv = ev->keyval;
+    if (kv == GDK_KEY_Escape) { ls_cleanup(); return TRUE; }
+    if (kv == GDK_KEY_space || kv == GDK_KEY_Return || kv == GDK_KEY_KP_Enter) {
+        ls_finish_cb(NULL, GINT_TO_POINTER(0)); return TRUE;
+    }
+    if (kv == GDK_KEY_a || kv == GDK_KEY_A) {
+        ls_toggle_auto_cb(NULL, NULL); return TRUE;
+    }
+    return FALSE;
+}
+
 static gboolean ls_border_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
     (void)d;
     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
@@ -513,6 +526,8 @@ void longshot_start(Rect r) {
 
     int hy = r.y + r.h + 10;
     if (hy + 50 > sh) hy = r.y > 54 ? r.y - 52 : 10;
+    gtk_widget_add_events(hw, GDK_KEY_PRESS_MASK);
+    g_signal_connect(hw, "key-press-event", G_CALLBACK(ls_key_cb), NULL);
     gtk_window_move(GTK_WINDOW(hw), r.x < 10 ? 10 : r.x, hy);
     gtk_widget_show_all(hw);
     GdkWindow *hgw = gtk_widget_get_window(hw);

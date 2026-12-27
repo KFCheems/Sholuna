@@ -57,6 +57,7 @@ static void dispatch_cmd(const char *line, int cfd) {
 
     const char *resp = "OK\n";
     if (strcmp(cmd, "snip") == 0) overlay_start(OVERLAY_SNIP);
+    else if (strcmp(cmd, "snip-copy") == 0) overlay_start(OVERLAY_SNIP_COPY);
     else if (strncmp(cmd, "delay", 5) == 0) {
         int sec = (cmd[5] == ' ') ? atoi(cmd + 6) : g_app.cfg.delay_sec;
         overlay_start_delayed(sec);
@@ -69,7 +70,15 @@ static void dispatch_cmd(const char *line, int cfd) {
     else if (strcmp(cmd, "translate") == 0) overlay_start(OVERLAY_TRANSLATE);
     else if (strcmp(cmd, "color") == 0) overlay_start(OVERLAY_COLOR);
     else if (strcmp(cmd, "ball") == 0) { float_ball_toggle(); tray_rebuild_menu(); }
+    else if (strcmp(cmd, "close-pins") == 0) pin_close_all_to_trash();
     else if (strcmp(cmd, "toggle-pins") == 0) pin_toggle_all_visibility();
+    else if (strcmp(cmd, "toggle-hotkeys") == 0) {
+        g_app.cfg.hotkeys_enabled = !g_app.cfg.hotkeys_enabled;
+        config_save(&g_app.cfg);
+        hotkey_reload();
+        tray_rebuild_menu();
+        resp = g_app.cfg.hotkeys_enabled ? "ON\n" : "OFF\n";
+    }
     else if (strcmp(cmd, "unclickthrough") == 0) pin_disable_all_clickthrough();
     else if (strncmp(cmd, "copy-file ", 10) == 0) resp = clipboard_copy_file(cmd + 10) ? "OK\n" : "ERR\n";
     else if (strncmp(cmd, "copy-image ", 11) == 0) {
@@ -129,6 +138,7 @@ static int run_daemon(void) {
     clipboard_init();
     history_scan_existing();
     tray_init();
+    hotkey_init();
     if (g_app.cfg.show_float_ball) float_ball_set_visible(true);
 
     GIOChannel *ch = g_io_channel_unix_new(sfd);
@@ -139,6 +149,7 @@ static int run_daemon(void) {
 
     float_ball_cleanup();
     pin_close_all();
+    hotkey_cleanup();
     tray_cleanup();
     clipboard_cleanup();
     if (g_app.ipc_watch_id) g_source_remove(g_app.ipc_watch_id);
@@ -448,6 +459,27 @@ static int run_self_test(void) {
     }
     free(otext);
 
+    /* 8. Native X11 global hotkey parser & keycode resolution */
+    static const char *default_hks[] = {
+        "Ctrl+1", "Alt+1", "Ctrl+Alt+1", "Ctrl+2", "Ctrl+3", "Alt+2", "Ctrl+Shift+2"
+    };
+    int hk_ok = 0;
+    Display *hdpy = capture_xdisplay();
+    for (size_t i = 0; i < sizeof(default_hks) / sizeof(default_hks[0]); i++) {
+        unsigned int mods = 0; KeySym sym = NoSymbol;
+        if (hotkey_parse_spec(default_hks[i], &mods, &sym) && hdpy && XKeysymToKeycode(hdpy, sym) != 0) {
+            hk_ok++;
+        }
+    }
+    unsigned int dm = 0; KeySym ds = NoSymbol;
+    bool empty_rejected = !hotkey_parse_spec("", &dm, &ds);
+    if (hk_ok == 7 && empty_rejected) {
+        printf("[PASS] 8. Global hotkey parser & X11 keycodes: 7/7 defaults valid\n");
+    } else {
+        printf("[FAIL] 8. Global hotkey parser (ok=%d/7 empty_rejected=%d)\n", hk_ok, (int)empty_rejected);
+        fails++;
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -456,8 +488,9 @@ static void print_usage(void) {
     printf(
         "Sholuna %s (Pure C Complete Native Replacement for Linux X11)\n"
         "Usage:\n"
-        "  sholuna daemon                 Start background tray + IPC daemon\n"
+        "  sholuna daemon                 Start background tray + X11 hotkey + IPC daemon\n"
         "  sholuna snip                   Interactive region/window capture & annotation\n"
+        "  sholuna snip-copy              Capture region/window & immediately copy\n"
         "  sholuna delay [sec]            Delayed screenshot with countdown (default 3s)\n"
         "  sholuna pin                    Pin image/color/text from clipboard\n"
         "  sholuna restore-pin            Restore last closed floating pin\n"
@@ -468,13 +501,15 @@ static void print_usage(void) {
         "  sholuna translate              AI screenshot translation (+ in-place pin)\n"
         "  sholuna color                  Screen magnifier & color picker\n"
         "  sholuna ball                   Toggle desktop quick-capture floating ball\n"
+        "  sholuna close-pins             Close all unlocked pins (to restore trash)\n"
         "  sholuna toggle-pins            Show/hide all floating pins\n"
+        "  sholuna toggle-hotkeys         Enable/disable native X11 global hotkeys\n"
         "  sholuna unclickthrough         Disable click-through on all pins\n"
         "  sholuna full [--file|--image|--both] [--2x] [--beautify] [output.png]\n"
         "  sholuna copy-file <path>       Serve lossless PNG file URI (anti-compression)\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (7/7)\n"
+        "  sholuna --self-test            Run automated verification suite (8/8)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }
@@ -521,10 +556,12 @@ int main(int argc, char **argv) {
         char reply[64]; ipc_send_cmd(g_app.socket_path, "quit", reply, sizeof(reply)); return 0;
     }
 
-    if (strcmp(cmd, "snip") == 0 || strcmp(cmd, "pin") == 0 || strcmp(cmd, "restore-pin") == 0 ||
-        strcmp(cmd, "pin-window") == 0 || strcmp(cmd, "long") == 0 || strcmp(cmd, "record") == 0 ||
-        strcmp(cmd, "ocr") == 0 || strcmp(cmd, "translate") == 0 || strcmp(cmd, "color") == 0 ||
-        strcmp(cmd, "ball") == 0 || strcmp(cmd, "toggle-pins") == 0 || strcmp(cmd, "unclickthrough") == 0) {
+    if (strcmp(cmd, "snip") == 0 || strcmp(cmd, "snip-copy") == 0 || strcmp(cmd, "pin") == 0 ||
+        strcmp(cmd, "restore-pin") == 0 || strcmp(cmd, "pin-window") == 0 || strcmp(cmd, "long") == 0 ||
+        strcmp(cmd, "record") == 0 || strcmp(cmd, "ocr") == 0 || strcmp(cmd, "translate") == 0 ||
+        strcmp(cmd, "color") == 0 || strcmp(cmd, "ball") == 0 || strcmp(cmd, "close-pins") == 0 ||
+        strcmp(cmd, "toggle-pins") == 0 || strcmp(cmd, "toggle-hotkeys") == 0 ||
+        strcmp(cmd, "unclickthrough") == 0) {
         if (!ensure_daemon_running(self_exe, g_app.socket_path)) {
             fprintf(stderr, "error: failed to start sholuna daemon\n"); return 1;
         }

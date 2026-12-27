@@ -87,6 +87,17 @@ void config_init_defaults(PixConfig *cfg) {
     snprintf(cfg->ai_model, sizeof(cfg->ai_model), "qwen2.5:7b");
     cfg->ai_api_key[0] = '\0';
     snprintf(cfg->ai_target_lang, sizeof(cfg->ai_target_lang), "简体中文");
+    cfg->hotkeys_enabled = true;
+    snprintf(cfg->hk_snip, sizeof(cfg->hk_snip), "Ctrl+1");
+    snprintf(cfg->hk_delay, sizeof(cfg->hk_delay), "Alt+1");
+    snprintf(cfg->hk_snip_copy, sizeof(cfg->hk_snip_copy), "Ctrl+Alt+1");
+    snprintf(cfg->hk_pin, sizeof(cfg->hk_pin), "Ctrl+2");
+    snprintf(cfg->hk_restore_pin, sizeof(cfg->hk_restore_pin), "Ctrl+3");
+    snprintf(cfg->hk_close_pins, sizeof(cfg->hk_close_pins), "Alt+2");
+    snprintf(cfg->hk_toggle_pins, sizeof(cfg->hk_toggle_pins), "Ctrl+Shift+2");
+    snprintf(cfg->hk_ocr, sizeof(cfg->hk_ocr), "Ctrl+Alt+O");
+    snprintf(cfg->hk_record, sizeof(cfg->hk_record), "Ctrl+Alt+G");
+    snprintf(cfg->hk_translate, sizeof(cfg->hk_translate), "Ctrl+Alt+Q");
 }
 
 bool config_ensure_dirs(const PixConfig *cfg) {
@@ -183,6 +194,28 @@ bool config_load(PixConfig *cfg) {
             snprintf(cfg->ai_api_key, sizeof(cfg->ai_api_key), "%s", v);
         } else if (strcmp(k, "ai_target_lang") == 0 && *v) {
             snprintf(cfg->ai_target_lang, sizeof(cfg->ai_target_lang), "%s", v);
+        } else if (strcmp(k, "hotkeys_enabled") == 0) {
+            cfg->hotkeys_enabled = parse_bool(v);
+        } else if (strcmp(k, "hk_snip") == 0) {
+            snprintf(cfg->hk_snip, sizeof(cfg->hk_snip), "%s", v);
+        } else if (strcmp(k, "hk_delay") == 0) {
+            snprintf(cfg->hk_delay, sizeof(cfg->hk_delay), "%s", v);
+        } else if (strcmp(k, "hk_snip_copy") == 0) {
+            snprintf(cfg->hk_snip_copy, sizeof(cfg->hk_snip_copy), "%s", v);
+        } else if (strcmp(k, "hk_pin") == 0) {
+            snprintf(cfg->hk_pin, sizeof(cfg->hk_pin), "%s", v);
+        } else if (strcmp(k, "hk_restore_pin") == 0) {
+            snprintf(cfg->hk_restore_pin, sizeof(cfg->hk_restore_pin), "%s", v);
+        } else if (strcmp(k, "hk_close_pins") == 0) {
+            snprintf(cfg->hk_close_pins, sizeof(cfg->hk_close_pins), "%s", v);
+        } else if (strcmp(k, "hk_toggle_pins") == 0) {
+            snprintf(cfg->hk_toggle_pins, sizeof(cfg->hk_toggle_pins), "%s", v);
+        } else if (strcmp(k, "hk_ocr") == 0) {
+            snprintf(cfg->hk_ocr, sizeof(cfg->hk_ocr), "%s", v);
+        } else if (strcmp(k, "hk_record") == 0) {
+            snprintf(cfg->hk_record, sizeof(cfg->hk_record), "%s", v);
+        } else if (strcmp(k, "hk_translate") == 0) {
+            snprintf(cfg->hk_translate, sizeof(cfg->hk_translate), "%s", v);
         }
     }
     fclose(fp);
@@ -232,7 +265,19 @@ bool config_save(const PixConfig *cfg) {
         "ai_api_url=%s\n"
         "ai_model=%s\n"
         "ai_api_key=%s\n"
-        "ai_target_lang=%s\n",
+        "ai_target_lang=%s\n"
+        "\n[Hotkeys]\n"
+        "hotkeys_enabled=%s\n"
+        "hk_snip=%s\n"
+        "hk_delay=%s\n"
+        "hk_snip_copy=%s\n"
+        "hk_pin=%s\n"
+        "hk_restore_pin=%s\n"
+        "hk_close_pins=%s\n"
+        "hk_toggle_pins=%s\n"
+        "hk_ocr=%s\n"
+        "hk_record=%s\n"
+        "hk_translate=%s\n",
         cfg->save_dir,
         (int)cfg->copy_mode,
         cfg->png_level,
@@ -258,7 +303,18 @@ bool config_save(const PixConfig *cfg) {
         cfg->ai_api_url,
         cfg->ai_model,
         cfg->ai_api_key,
-        cfg->ai_target_lang);
+        cfg->ai_target_lang,
+        cfg->hotkeys_enabled ? "true" : "false",
+        cfg->hk_snip,
+        cfg->hk_delay,
+        cfg->hk_snip_copy,
+        cfg->hk_pin,
+        cfg->hk_restore_pin,
+        cfg->hk_close_pins,
+        cfg->hk_toggle_pins,
+        cfg->hk_ocr,
+        cfg->hk_record,
+        cfg->hk_translate);
 
     if (fflush(fp) != 0 || fclose(fp) != 0) {
         unlink(tmp_path);

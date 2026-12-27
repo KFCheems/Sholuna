@@ -13,7 +13,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "2.0.0"
+#define SHOLUNA_VERSION "2.1.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 24
 #define MAX_PINS 64
@@ -47,6 +47,7 @@ typedef enum {
 
 typedef enum {
     OVERLAY_SNIP = 0,
+    OVERLAY_SNIP_COPY,
     OVERLAY_LONG,
     OVERLAY_RECORD,
     OVERLAY_OCR,
@@ -137,6 +138,17 @@ typedef struct {
     char ai_model[128];
     char ai_api_key[256];
     char ai_target_lang[64];
+    bool hotkeys_enabled;
+    char hk_snip[64];         /* default "Ctrl+1" */
+    char hk_delay[64];        /* default "Alt+1" */
+    char hk_snip_copy[64];    /* default "Ctrl+Alt+1" */
+    char hk_pin[64];          /* default "Ctrl+2" */
+    char hk_restore_pin[64];  /* default "Ctrl+3" */
+    char hk_close_pins[64];   /* default "Alt+2" */
+    char hk_toggle_pins[64];  /* default "Ctrl+Shift+2" */
+    char hk_ocr[64];          /* default "Ctrl+Alt+O" */
+    char hk_record[64];       /* default "Ctrl+Alt+G" */
+    char hk_translate[64];    /* default "Ctrl+Alt+Q" */
 } PixConfig;
 
 typedef struct {
@@ -265,6 +277,28 @@ void overlay_start(OverlayMode mode);
 void overlay_start_delayed(int sec);
 void overlay_cancel(void);
 
+/* hotkey.c */
+typedef enum {
+    HK_SNIP = 0,
+    HK_DELAY,
+    HK_SNIP_COPY,
+    HK_PIN,
+    HK_RESTORE_PIN,
+    HK_CLOSE_PINS,
+    HK_TOGGLE_PINS,
+    HK_OCR,
+    HK_RECORD,
+    HK_TRANSLATE,
+    HK_COUNT
+} HotkeyAction;
+
+bool hotkey_parse_spec(const char *spec, unsigned int *out_mods, KeySym *out_sym);
+void hotkey_init(void);
+void hotkey_reload(void);
+void hotkey_cleanup(void);
+bool hotkey_is_grabbed(HotkeyAction act);
+const char *hotkey_get_spec(HotkeyAction act);
+
 /* pin.c */
 void pin_create_from_surface(cairo_surface_t *surf, int x, int y, const char *saved_path);
 void pin_create_live_region(Rect r);
@@ -274,6 +308,7 @@ void pin_create_from_text(const char *text);
 bool pin_restore_last(void);
 void pin_toggle_all_visibility(void);
 void pin_disable_all_clickthrough(void);
+void pin_close_all_to_trash(void);
 void pin_close_all(void);
 int pin_count(void);
 
