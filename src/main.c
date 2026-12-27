@@ -427,7 +427,7 @@ static int run_self_test(void) {
         fails++;
     }
 
-    /* 7. High-accuracy Offline OCR + TSV word bounding boxes */
+    /* 7. High-accuracy Adaptive Offline OCR (light + dark mode) + TSV word bounding boxes */
     cairo_surface_t *os = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 720, 130);
     cairo_t *ocr = cairo_create(os);
     cairo_set_source_rgb(ocr, 1, 1, 1); cairo_paint(ocr);
@@ -445,13 +445,32 @@ static int run_self_test(void) {
     int wcnt = wl.count;
     ocr_words_free(&wl);
     cairo_surface_destroy(os);
-    if (otext && strstr(otext, "Sholuna") && strstr(otext, "2026") && tsv_ok && wcnt >= 3) {
-        printf("[PASS] 7. Offline OCR + TSV boxes (%d words): \"%s\"\n", wcnt, otext);
+
+    /* Dark-mode sub-check (#181A20 bg, #F2F4F8 light text) */
+    cairo_surface_t *dark_surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 720, 130);
+    cairo_t *dcr = cairo_create(dark_surf);
+    cairo_set_source_rgb(dcr, 0x18 / 255.0, 0x1A / 255.0, 0x20 / 255.0); cairo_paint(dcr);
+    cairo_set_source_rgb(dcr, 0xF2 / 255.0, 0xF4 / 255.0, 0xF8 / 255.0);
+    PangoLayout *dlo = pango_cairo_create_layout(dcr);
+    PangoFontDescription *dfd = pango_font_description_from_string("Noto Sans CJK SC Bold 32");
+    pango_layout_set_font_description(dlo, dfd);
+    pango_layout_set_text(dlo, "DarkMode 无损截图 2026", -1);
+    cairo_move_to(dcr, 36, 36); pango_cairo_show_layout(dcr, dlo);
+    pango_font_description_free(dfd); g_object_unref(dlo); cairo_destroy(dcr);
+    char *dtext = ocr_recognize_surface_sync(dark_surf);
+    cairo_surface_destroy(dark_surf);
+
+    bool light_ok = otext && strstr(otext, "Sholuna") && strstr(otext, "高清无损截图") && strstr(otext, "2026");
+    bool dark_ok = dtext && strstr(dtext, "DarkMode") && strstr(dtext, "无损截图") && strstr(dtext, "2026");
+    if (light_ok && dark_ok && tsv_ok && wcnt >= 3) {
+        printf("[PASS] 7. Adaptive OCR light+dark + TSV (%d words): \"%s\" | \"%s\"\n", wcnt, otext, dtext);
     } else {
-        printf("[FAIL] 7. Offline OCR/TSV (words=%d, text=\"%s\")\n", wcnt, otext ? otext : "(null)");
+        printf("[FAIL] 7. Adaptive OCR/TSV (words=%d, light=\"%s\", dark=\"%s\")\n",
+               wcnt, otext ? otext : "(null)", dtext ? dtext : "(null)");
         fails++;
     }
     free(otext);
+    free(dtext);
 
     /* 8. Native X11 global hotkey parser & keycode resolution */
     static const char *default_hks[] = {
@@ -495,6 +514,28 @@ static int run_self_test(void) {
         fails++;
     }
 
+    /* 10. Z-order window occlusion detection */
+    WinRectList zlist;
+    memset(&zlist, 0, sizeof(zlist));
+    Rect scr = {0, 0, 1920, 1080};
+    zlist.items[0] = (WinRectEntry){ .rect = {100, 100, 1000, 800}, .z_group = 0, .is_child = false };
+    zlist.items[1] = (WinRectEntry){ .rect = {150, 150, 200, 150},  .z_group = 0, .is_child = true  };
+    zlist.items[2] = (WinRectEntry){ .rect = {300, 300, 100, 100},  .z_group = 1, .is_child = false };
+    zlist.items[3] = (WinRectEntry){ .rect = scr,                   .z_group = INT_MAX, .is_child = false };
+    zlist.count = 4;
+    Rect hit_top = capture_find_window_at(&zlist, 350, 350, scr);
+    Rect hit_child = capture_find_window_at(&zlist, 200, 200, scr);
+    bool z_ok = (hit_top.x == 100 && hit_top.y == 100 && hit_top.w == 1000 && hit_top.h == 800) &&
+                (hit_child.x == 150 && hit_child.y == 150 && hit_child.w == 200 && hit_child.h == 150);
+    if (z_ok) {
+        printf("[PASS] 10. Z-order window detection: occluded ignored, active child selected\n");
+    } else {
+        printf("[FAIL] 10. Z-order detection (top=%d,%d %dx%d child=%d,%d %dx%d)\n",
+               hit_top.x, hit_top.y, hit_top.w, hit_top.h,
+               hit_child.x, hit_child.y, hit_child.w, hit_child.h);
+        fails++;
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -525,7 +566,7 @@ static void print_usage(void) {
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (9/9)\n"
+        "  sholuna --self-test            Run automated verification suite (10/10)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }

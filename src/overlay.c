@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <gdk/gdkkeysyms.h>
 #include <gdk/gdkx.h>
+#include <malloc.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <stdio.h>
@@ -72,16 +73,23 @@ typedef enum {
     DRAG_MOVE_SEL,
     DRAG_RESIZE_SEL,
     DRAG_ANNOT,
-    DRAG_MOVE_ANNOT
+    DRAG_MOVE_ANNOT,
+    DRAG_RESIZE_ANNOT
 } DragMode;
 
 typedef struct {
     GtkWidget *win;
     GtkWidget *fixed;
     GtkWidget *area;
-    GtkWidget *text_entry;
+    GtkWidget *text_view;
     bool text_active;
     double text_x, text_y;
+    int editing_text_idx;
+
+    bool kbd_grabbed;
+    guint grab_timer_id;
+    int grab_retries;
+    const char *cur_cursor;
 
     OverlayMode mode;
     cairo_surface_t *bg;
@@ -98,6 +106,7 @@ typedef struct {
     Rect orig_sel;
     DragMode drag;
     int resize_handle;
+    int annot_handle;
 
     ToolType tool;
     Color cur_color;
@@ -150,36 +159,36 @@ static const struct {
     int width;
     const char *tip;
 } TB_DEFS[BTN_COUNT] = {
-    {BTN_SELECT,      false, 26, "选择/移动标注 (Ctrl+E / V)"},
-    {BTN_RECT,        false, 26, "矩形 (Shift+1 / 1)"},
-    {BTN_ELLIPSE,     false, 26, "椭圆 (再按 Shift+1 / 1)"},
-    {BTN_LINE,        false, 26, "直线 (Shift+2 / 2)"},
-    {BTN_ARROW,       false, 26, "箭头 (Shift+3 / 3)"},
-    {BTN_NUMBER,      false, 26, "序号 ① (Shift+4 / 4)"},
-    {BTN_PEN,         false, 26, "画笔 (Shift+5 / 5)"},
-    {BTN_HIGHLIGHTER, false, 26, "荧光笔 (Shift+6 / 6)"},
-    {BTN_MOSAIC,      false, 26, "马赛克 (Shift+7 / 7)"},
-    {BTN_BLUR,        false, 26, "模糊 (再按 Shift+7 / 7)"},
-    {BTN_TEXT,        false, 26, "文字 (Shift+8 / 8)"},
-    {BTN_ERASER,      false, 26, "橡皮擦 (Shift+9 / 9)"},
-    {BTN_SPOTLIGHT,   false, 26, "聚光灯高亮 (Shift+0 / 0)"},
-    {BTN_MAGNIFIER,   false, 26, "局部放大镜 (Shift+= / M)"},
-    {BTN_SEP1,        true,   7, NULL},
-    {BTN_UNDO,        false, 24, "撤销 (Ctrl+Z)"},
-    {BTN_REDO,        false, 24, "重做 (Ctrl+Y)"},
-    {BTN_SEP2,        true,   7, NULL},
-    {BTN_LONG,        false, 26, "长截图 (L)"},
-    {BTN_RECORD,      false, 26, "录屏 GIF/MP4 (G)"},
-    {BTN_OCR,         false, 30, "OCR 识字 (Shift+C / O)"},
-    {BTN_TRANSLATE,   false, 26, "AI 翻译 (Ctrl+Q)"},
-    {BTN_QR,          false, 26, "识别二维码 (Q)"},
-    {BTN_BEAUTIFY,    false, 26, "圆角阴影美化 (B)"},
-    {BTN_2X,          false, 26, "2× 超清放大开关"},
-    {BTN_SEP3,        true,   7, NULL},
-    {BTN_PIN,         false, 26, "贴图到屏幕 (Tab / Ctrl+T)"},
-    {BTN_SAVE,        false, 26, "保存 PNG (Ctrl+S, 快速 Ctrl+Shift+S)"},
-    {BTN_DONE,        false, 28, "复制并完成 (Enter / Ctrl+C)"},
-    {BTN_CANCEL,      false, 24, "取消 (Esc / Ctrl+W)"},
+    {BTN_SELECT,      false, 29, "选择/移动标注 (Ctrl+E / V)"},
+    {BTN_RECT,        false, 29, "矩形 (Shift+1 / 1)"},
+    {BTN_ELLIPSE,     false, 29, "椭圆 (再按 Shift+1 / 1)"},
+    {BTN_LINE,        false, 29, "直线 (Shift+2 / 2)"},
+    {BTN_ARROW,       false, 29, "箭头 (Shift+3 / 3)"},
+    {BTN_NUMBER,      false, 29, "序号 ① (Shift+4 / 4)"},
+    {BTN_PEN,         false, 29, "画笔 (Shift+5 / 5)"},
+    {BTN_HIGHLIGHTER, false, 29, "荧光笔 (Shift+6 / 6)"},
+    {BTN_MOSAIC,      false, 29, "马赛克 (Shift+7 / 7)"},
+    {BTN_BLUR,        false, 29, "模糊 (再按 Shift+7 / 7)"},
+    {BTN_TEXT,        false, 29, "文字 (Shift+8 / 8)"},
+    {BTN_ERASER,      false, 29, "橡皮擦 (Shift+9 / 9)"},
+    {BTN_SPOTLIGHT,   false, 29, "聚光灯高亮 (Shift+0 / 0)"},
+    {BTN_MAGNIFIER,   false, 29, "局部放大镜 (Shift+= / M)"},
+    {BTN_SEP1,        true,  10, NULL},
+    {BTN_UNDO,        false, 29, "撤销 (Ctrl+Z)"},
+    {BTN_REDO,        false, 29, "重做 (Ctrl+Y)"},
+    {BTN_SEP2,        true,  10, NULL},
+    {BTN_LONG,        false, 29, "长截图 (L)"},
+    {BTN_RECORD,      false, 29, "录屏 GIF/MP4 (G)"},
+    {BTN_OCR,         false, 34, "OCR 识字 (Shift+C / O)"},
+    {BTN_TRANSLATE,   false, 29, "AI 翻译 (Ctrl+Q)"},
+    {BTN_QR,          false, 29, "识别二维码 (Q)"},
+    {BTN_BEAUTIFY,    false, 29, "圆角阴影美化 (B)"},
+    {BTN_2X,          false, 29, "2× 超清放大开关"},
+    {BTN_SEP3,        true,  10, NULL},
+    {BTN_PIN,         false, 29, "贴图到屏幕 (Tab / Ctrl+T)"},
+    {BTN_SAVE,        false, 29, "保存 PNG (Ctrl+S, 快速 Ctrl+Shift+S)"},
+    {BTN_DONE,        false, 34, "复制并完成 (Enter / Ctrl+C)"},
+    {BTN_CANCEL,      false, 29, "取消 (Esc / Ctrl+W)"},
 };
 
 static bool is_draw_tool(ToolType t) {
@@ -269,10 +278,116 @@ static void switch_snapshot(int delta) {
     gtk_widget_queue_draw(g_ov.area);
 }
 
+static void overlay_set_cursor(const char *name) {
+    if (!g_ov.win || !name) return;
+    if (g_ov.cur_cursor && strcmp(g_ov.cur_cursor, name) == 0) return;
+    GdkWindow *gw = gtk_widget_get_window(g_ov.win);
+    if (!gw) return;
+    GdkCursor *cur = gdk_cursor_new_from_name(gdk_window_get_display(gw), name);
+    if (cur) {
+        gdk_window_set_cursor(gw, cur);
+        g_object_unref(cur);
+        g_ov.cur_cursor = name;
+    }
+}
+
+static bool subbar_should_show(void) {
+    return is_draw_tool(g_ov.tool) || (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count);
+}
+
+static ToolType active_style_tool(void) {
+    if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
+        return g_ov.annots.items[g_ov.sel_annot_idx].type;
+    }
+    return g_ov.tool;
+}
+
+static void resize_text_view_to_content(void) {
+    if (!g_ov.text_view) return;
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view));
+    GtkTextIter s, e;
+    gtk_text_buffer_get_bounds(buf, &s, &e);
+    gchar *txt = gtk_text_buffer_get_text(buf, &s, &e, FALSE);
+    const char *measure = (txt && *txt) ? txt : "输入文字";
+
+    cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+    cairo_t *tcr = cairo_create(tmp);
+    PangoLayout *lo = pango_cairo_create_layout(tcr);
+    char fdesc_str[64];
+    snprintf(fdesc_str, sizeof(fdesc_str), "Noto Sans CJK SC Bold %d", g_ov.font_size);
+    PangoFontDescription *fd = pango_font_description_from_string(fdesc_str);
+    pango_layout_set_font_description(lo, fd);
+    pango_layout_set_text(lo, measure, -1);
+    int pw = 0, ph = 0;
+    pango_layout_get_pixel_size(lo, &pw, &ph);
+    pango_font_description_free(fd);
+    g_object_unref(lo);
+    cairo_destroy(tcr);
+    cairo_surface_destroy(tmp);
+    g_free(txt);
+
+    int max_w = g_ov.screen_bounds.w - (int)g_ov.text_x - 16;
+    if (max_w < 120) max_w = 120;
+    int nw = pw + 26;
+    if (nw < 110) nw = 110;
+    if (nw > max_w) nw = max_w;
+    int nh = ph + 16;
+    if (nh < g_ov.font_size + 18) nh = g_ov.font_size + 18;
+    gtk_widget_set_size_request(g_ov.text_view, nw, nh);
+}
+
+static void on_text_buf_changed(GtkTextBuffer *buf, gpointer d) {
+    (void)buf; (void)d;
+    if (g_ov.text_active) resize_text_view_to_content();
+}
+
+static void apply_text_view_css(void) {
+    if (!g_ov.text_view) return;
+    char css[320];
+    snprintf(css, sizeof(css),
+             "textview, textview text { background: rgba(16,18,24,0.84); color: rgb(%d,%d,%d);"
+             " caret-color: #22A6F2; }"
+             " textview { border: 1.5px dashed #22A6F2; border-radius: 4px; padding: 4px 8px;"
+             " font-family: 'Noto Sans CJK SC'; font-size: %dpx; font-weight: bold; }",
+             (int)(g_ov.cur_color.r * 255), (int)(g_ov.cur_color.g * 255),
+             (int)(g_ov.cur_color.b * 255), g_ov.font_size);
+    GtkCssProvider *prov = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(prov, css, -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(g_ov.text_view),
+                                   GTK_STYLE_PROVIDER(prov), GTK_STYLE_PROVIDER_PRIORITY_USER);
+    g_object_unref(prov);
+}
+
+static void cancel_text_entry(void) {
+    if (!g_ov.text_active || !g_ov.text_view) return;
+    g_ov.text_active = false;
+    g_ov.editing_text_idx = -1;
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view));
+    gtk_text_buffer_set_text(buf, "", 0);
+    gtk_widget_hide(g_ov.text_view);
+    gtk_widget_grab_focus(g_ov.area);
+    gtk_widget_queue_draw(g_ov.area);
+}
+
 static void commit_text_entry(void) {
-    if (!g_ov.text_active || !g_ov.text_entry) return;
-    const char *txt = gtk_entry_get_text(GTK_ENTRY(g_ov.text_entry));
-    if (txt && *txt) {
+    if (!g_ov.text_active || !g_ov.text_view) return;
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view));
+    GtkTextIter s, e;
+    gtk_text_buffer_get_bounds(buf, &s, &e);
+    gchar *txt = gtk_text_buffer_get_text(buf, &s, &e, FALSE);
+    bool has_text = (txt && *txt);
+    if (g_ov.editing_text_idx >= 0 && g_ov.editing_text_idx < g_ov.annots.count) {
+        Annotation *ea = &g_ov.annots.items[g_ov.editing_text_idx];
+        if (has_text) {
+            free(ea->text);
+            ea->text = strdup(txt);
+            ea->color = g_ov.cur_color;
+            ea->font_size = g_ov.font_size;
+        } else {
+            annot_delete_at(&g_ov.annots, g_ov.editing_text_idx);
+            g_ov.sel_annot_idx = -1;
+        }
+    } else if (has_text) {
         Annotation a = {0};
         a.type = TOOL_TEXT;
         a.color = g_ov.cur_color;
@@ -282,71 +397,83 @@ static void commit_text_entry(void) {
         annot_push(&g_ov.annots, &a);
         annot_item_free(&a);
     }
+    g_free(txt);
     g_ov.text_active = false;
-    gtk_entry_set_text(GTK_ENTRY(g_ov.text_entry), "");
-    gtk_widget_hide(g_ov.text_entry);
+    g_ov.editing_text_idx = -1;
+    gtk_text_buffer_set_text(buf, "", 0);
+    gtk_widget_hide(g_ov.text_view);
     gtk_widget_grab_focus(g_ov.area);
     gtk_widget_queue_draw(g_ov.area);
 }
 
-static void open_text_entry(double x, double y) {
+static void open_text_entry(double x, double y, int edit_idx) {
     commit_text_entry();
-    g_ov.text_active = true; g_ov.text_x = x; g_ov.text_y = y;
-    char css[256];
-    snprintf(css, sizeof(css),
-             "entry { background: rgba(20,22,28,0.78); color: rgb(%d,%d,%d);"
-             " border: 1px dashed #22A6F2; border-radius: 3px; padding: 2px 6px;"
-             " font-family: 'Noto Sans CJK SC'; font-size: %dpx; font-weight: bold; }",
-             (int)(g_ov.cur_color.r * 255), (int)(g_ov.cur_color.g * 255),
-             (int)(g_ov.cur_color.b * 255), g_ov.font_size);
-    GtkCssProvider *prov = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(prov, css, -1, NULL);
-    gtk_style_context_add_provider(gtk_widget_get_style_context(g_ov.text_entry),
-                                   GTK_STYLE_PROVIDER(prov), GTK_STYLE_PROVIDER_PRIORITY_USER);
-    g_object_unref(prov);
-    int px = (int)x, py = (int)y;
-    if (px > g_ov.screen_bounds.w - 220) px = g_ov.screen_bounds.w - 220;
-    if (py > g_ov.screen_bounds.h - 44) py = g_ov.screen_bounds.h - 44;
-    gtk_fixed_move(GTK_FIXED(g_ov.fixed), g_ov.text_entry, px, py);
-    gtk_widget_show(g_ov.text_entry);
-    gtk_widget_grab_focus(g_ov.text_entry);
+    g_ov.text_active = true;
+    g_ov.editing_text_idx = edit_idx;
+    g_ov.text_x = x;
+    g_ov.text_y = y;
+
+    GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view));
+    if (edit_idx >= 0 && edit_idx < g_ov.annots.count) {
+        Annotation *ea = &g_ov.annots.items[edit_idx];
+        g_ov.cur_color = ea->color;
+        g_ov.font_size = ea->font_size > 0 ? ea->font_size : 19;
+        g_ov.text_x = ea->x1;
+        g_ov.text_y = ea->y1;
+        gtk_text_buffer_set_text(buf, ea->text ? ea->text : "", -1);
+    } else {
+        gtk_text_buffer_set_text(buf, "", 0);
+    }
+
+    apply_text_view_css();
+    resize_text_view_to_content();
+    int px = (int)g_ov.text_x, py = (int)g_ov.text_y;
+    if (px > g_ov.screen_bounds.w - 140) px = g_ov.screen_bounds.w - 140;
+    if (py > g_ov.screen_bounds.h - 48) py = g_ov.screen_bounds.h - 48;
+    if (px < 4) px = 4;
+    if (py < 4) py = 4;
+    gtk_fixed_move(GTK_FIXED(g_ov.fixed), g_ov.text_view, px, py);
+    gtk_widget_show(g_ov.text_view);
+    gtk_widget_grab_focus(g_ov.text_view);
+    overlay_set_cursor("text");
+    gtk_widget_queue_draw(g_ov.area);
 }
 
 static void layout_toolbar(void) {
     if (!g_ov.has_sel || g_ov.sel.w < 8 || g_ov.sel.h < 8) {
         g_ov.tb.visible = false; g_ov.sb.visible = false; return;
     }
-    int total_w = 12;
+    int total_w = 16;
     for (int i = 0; i < BTN_COUNT; i++) total_w += TB_DEFS[i].width;
-    int tb_h = 36, sw = g_ov.screen_bounds.w, sh = g_ov.screen_bounds.h;
+    int tb_h = 40, sw = g_ov.screen_bounds.w, sh = g_ov.screen_bounds.h;
     int tx = g_ov.sel.x + g_ov.sel.w - total_w;
     if (tx < 6) tx = 6;
     if (tx + total_w > sw - 6) tx = sw - total_w - 6;
 
-    int ty = g_ov.sel.y + g_ov.sel.h + 8;
-    int need_sb = is_draw_tool(g_ov.tool);
-    int sb_h = 34;
-    int total_below = tb_h + (need_sb ? (sb_h + 4) : 0);
+    int ty = g_ov.sel.y + g_ov.sel.h + 10;
+    int need_sb = subbar_should_show();
+    int sb_h = 38;
+    int total_below = tb_h + (need_sb ? (sb_h + 6) : 0);
     if (ty + total_below > sh - 6) {
-        ty = g_ov.sel.y - tb_h - 8;
-        if (ty < 6) ty = g_ov.sel.y + g_ov.sel.h - tb_h - 8;
+        ty = g_ov.sel.y - tb_h - 10;
+        if (ty < 6) ty = g_ov.sel.y + g_ov.sel.h - tb_h - 10;
         if (ty < 6) ty = 6;
     }
 
     g_ov.tb.x = tx; g_ov.tb.y = ty; g_ov.tb.w = total_w; g_ov.tb.h = tb_h;
     g_ov.tb.visible = true;
-    int cx = tx + 6;
+    int cx = tx + 8;
     for (int i = 0; i < BTN_COUNT; i++) {
-        g_ov.tb.btns[i] = (TbBtn){ TB_DEFS[i].id, TB_DEFS[i].is_sep, cx, ty + 3,
-                                   TB_DEFS[i].width, tb_h - 6, TB_DEFS[i].tip };
+        g_ov.tb.btns[i] = (TbBtn){ TB_DEFS[i].id, TB_DEFS[i].is_sep, cx, ty + 4,
+                                   TB_DEFS[i].width, tb_h - 8, TB_DEFS[i].tip };
         cx += TB_DEFS[i].width;
     }
 
     if (need_sb) {
-        int sb_w = 344, sx = tx;
+        int sb_w = 368, sx = tx;
         if (sx + sb_w > sw - 6) sx = sw - sb_w - 6;
-        int sy = ty + tb_h + 4;
-        if (sy + sb_h > sh - 6) sy = ty - sb_h - 4;
+        int sy = ty + tb_h + 6;
+        if (sy + sb_h > sh - 6) sy = ty - sb_h - 6;
         g_ov.sb.x = sx; g_ov.sb.y = sy; g_ov.sb.w = sb_w; g_ov.sb.h = sb_h;
         g_ov.sb.visible = true;
     } else {
@@ -366,8 +493,15 @@ static int hit_resize_handle(int mx, int my) {
     if (!g_ov.has_sel) return -1;
     Pt h[8]; get_resize_handles(g_ov.sel, h);
     for (int i = 0; i < 8; i++) {
-        if (fabs(mx - h[i].x) <= 7.0 && fabs(my - h[i].y) <= 7.0) return i;
+        if (fabs(mx - h[i].x) <= 8.0 && fabs(my - h[i].y) <= 8.0) return i;
     }
+    /* Full border edge hit-testing (±4px) */
+    int x1 = g_ov.sel.x, y1 = g_ov.sel.y;
+    int x2 = x1 + g_ov.sel.w, y2 = y1 + g_ov.sel.h;
+    if (mx >= x1 && mx <= x2 && abs(my - y1) <= 4) return 1;
+    if (mx >= x1 && mx <= x2 && abs(my - y2) <= 4) return 5;
+    if (my >= y1 && my <= y2 && abs(mx - x1) <= 4) return 7;
+    if (my >= y1 && my <= y2 && abs(mx - x2) <= 4) return 3;
     return -1;
 }
 
@@ -375,16 +509,25 @@ static void close_overlay(void) {
     if (!g_app.overlay_active) return;
     g_app.overlay_active = false;
     g_ov.text_active = false;
+    g_ov.editing_text_idx = -1;
+    if (g_ov.grab_timer_id) { g_source_remove(g_ov.grab_timer_id); g_ov.grab_timer_id = 0; }
+    if (g_ov.kbd_grabbed) {
+        Display *dpy = capture_xdisplay();
+        if (dpy) { XUngrabKeyboard(dpy, CurrentTime); XFlush(dpy); }
+        g_ov.kbd_grabbed = false;
+    }
+    g_ov.cur_cursor = NULL;
     if (g_ov.win) {
         GdkWindow *gw = gtk_widget_get_window(g_ov.win);
         if (gw) app_unregister_own_window(GDK_WINDOW_XID(gw));
         gtk_widget_destroy(g_ov.win);
-        g_ov.win = NULL; g_ov.area = NULL; g_ov.fixed = NULL; g_ov.text_entry = NULL;
+        g_ov.win = NULL; g_ov.area = NULL; g_ov.fixed = NULL; g_ov.text_view = NULL;
     }
     annot_item_free(&g_ov.draft);
     g_ov.has_draft = false;
     annot_clear(&g_ov.annots);
     if (g_ov.bg) { cairo_surface_destroy(g_ov.bg); g_ov.bg = NULL; }
+    malloc_trim(0);
 }
 
 void overlay_cancel(void) { close_overlay(); }
@@ -469,7 +612,7 @@ static void finish_pin(void) {
     commit_text_entry();
     if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
     Rect r = g_ov.sel;
-    cairo_surface_t *baked = annot_bake_ex(g_ov.bg, r, &g_ov.annots, false);
+    cairo_surface_t *baked = annot_bake_ex(g_ov.bg, r, &g_ov.annots, g_ov.beautify);
     bool up = g_ov.upscale_2x;
     close_overlay();
     if (!baked) return;
@@ -663,7 +806,7 @@ static void draw_magnifier(cairo_t *cr) {
     if (g_ov.has_sel && g_ov.drag == DRAG_NONE && g_ov.mode != OVERLAY_COLOR) return;
     if (g_ov.drag == DRAG_ANNOT || g_ov.drag == DRAG_MOVE_ANNOT) return;
 
-    int grid = 11, zoom = 12, box = grid * zoom, info_h = 46, pad = 18;
+    int grid = 11, zoom = 12, box = grid * zoom, info_h = 58, pad = 18;
     int sw = g_ov.screen_bounds.w, sh = g_ov.screen_bounds.h;
     int lx = g_ov.mx + pad, ly = g_ov.my + pad;
     if (lx + box + 8 > sw) lx = g_ov.mx - box - pad;
@@ -672,22 +815,39 @@ static void draw_magnifier(cairo_t *cr) {
     if (ly < 4) ly = 4;
 
     cairo_save(cr);
-    round_rect_path(cr, lx - 2, ly - 2, box + 4, box + info_h + 4, 6);
-    cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.94);
+    round_rect_path(cr, lx - 3, ly - 1, box + 6, box + info_h + 6, 8);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+    cairo_fill(cr);
+    round_rect_path(cr, lx - 2, ly - 2, box + 4, box + info_h + 4, 8);
+    cairo_set_source_rgba(cr, 0.08, 0.09, 0.13, 0.95);
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.25); cairo_set_line_width(cr, 1); cairo_stroke(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.18); cairo_set_line_width(cr, 1); cairo_stroke(cr);
 
     cairo_save(cr);
-    cairo_rectangle(cr, lx, ly, box, box); cairo_clip(cr);
+    round_rect_path(cr, lx, ly, box, box, 5); cairo_clip(cr);
     cairo_translate(cr, lx, ly); cairo_scale(cr, zoom, zoom);
     cairo_set_source_surface(cr, g_ov.bg, -(g_ov.mx - grid / 2), -(g_ov.my - grid / 2));
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
     cairo_paint(cr);
     cairo_restore(cr);
 
+    /* Subtle pixel grid */
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.08);
+    cairo_set_line_width(cr, 0.5);
+    for (int i = 1; i < grid; i++) {
+        cairo_move_to(cr, lx + i * zoom, ly); cairo_line_to(cr, lx + i * zoom, ly + box);
+        cairo_move_to(cr, lx, ly + i * zoom); cairo_line_to(cr, lx + box, ly + i * zoom);
+    }
+    cairo_stroke(cr);
+
+    /* Translucent cyan crosshair bars + center pixel frame */
     int cpos = grid / 2;
-    cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.9);
-    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.24);
+    cairo_rectangle(cr, lx, ly + cpos * zoom, box, zoom);
+    cairo_rectangle(cr, lx + cpos * zoom, ly, zoom, box);
+    cairo_fill(cr);
+    cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.95);
+    cairo_set_line_width(cr, 1.4);
     cairo_rectangle(cr, lx + cpos * zoom, ly + cpos * zoom, zoom, zoom);
     cairo_stroke(cr);
 
@@ -698,18 +858,24 @@ static void draw_magnifier(cairo_t *cr) {
     else snprintf(posstr, sizeof(posstr), "X:%d Y:%d", g_ov.mx, g_ov.my);
 
     cairo_set_source_rgb(cr, r / 255.0, g / 255.0, b / 255.0);
-    round_rect_path(cr, lx + 6, ly + box + 7, 14, 14, 3);
+    round_rect_path(cr, lx + 6, ly + box + 7, 13, 13, 3);
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.5); cairo_set_line_width(cr, 0.8); cairo_stroke(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.55); cairo_set_line_width(cr, 0.8); cairo_stroke(cr);
 
     PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC 9");
+    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC 8.5");
     pango_layout_set_font_description(layout, fd);
-    cairo_set_source_rgb(cr, 0.96, 0.97, 0.99);
-    pango_layout_set_text(layout, cstr, -1); cairo_move_to(cr, lx + 25, ly + box + 6); pango_cairo_show_layout(cr, layout);
-    cairo_set_source_rgba(cr, 0.72, 0.76, 0.82, 0.95);
-    pango_layout_set_text(layout, posstr, -1); cairo_move_to(cr, lx + 6, ly + box + 24); pango_cairo_show_layout(cr, layout);
-    pango_font_description_free(fd); g_object_unref(layout);
+    cairo_set_source_rgb(cr, 0.97, 0.98, 1.0);
+    pango_layout_set_text(layout, cstr, -1); cairo_move_to(cr, lx + 24, ly + box + 5); pango_cairo_show_layout(cr, layout);
+    cairo_set_source_rgba(cr, 0.78, 0.82, 0.88, 0.95);
+    pango_layout_set_text(layout, posstr, -1); cairo_move_to(cr, lx + 6, ly + box + 23); pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(fd);
+    PangoFontDescription *fd2 = pango_font_description_from_string("Noto Sans CJK SC 7.5");
+    pango_layout_set_font_description(layout, fd2);
+    cairo_set_source_rgba(cr, 0.55, 0.60, 0.68, 0.92);
+    pango_layout_set_text(layout, "C 取色 · Shift 格式 · Alt 隐", -1);
+    cairo_move_to(cr, lx + 6, ly + box + 40); pango_cairo_show_layout(cr, layout);
+    pango_font_description_free(fd2); g_object_unref(layout);
     cairo_restore(cr);
 }
 
@@ -776,18 +942,21 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
     layout_toolbar();
     if (!g_ov.tb.visible) return;
     cairo_save(cr);
-    round_rect_path(cr, g_ov.tb.x, g_ov.tb.y + 2, g_ov.tb.w, g_ov.tb.h, 8);
-    cairo_set_source_rgba(cr, 0, 0, 0, 0.35); cairo_fill(cr);
-    round_rect_path(cr, g_ov.tb.x, g_ov.tb.y, g_ov.tb.w, g_ov.tb.h, 8);
-    cairo_set_source_rgba(cr, 0.11, 0.12, 0.16, 0.95); cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.16); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
+    /* Layered frosted glass shadow */
+    round_rect_path(cr, g_ov.tb.x - 1, g_ov.tb.y + 4, g_ov.tb.w + 2, g_ov.tb.h, 11);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.28); cairo_fill(cr);
+    round_rect_path(cr, g_ov.tb.x, g_ov.tb.y + 2, g_ov.tb.w, g_ov.tb.h, 10);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.34); cairo_fill(cr);
+    round_rect_path(cr, g_ov.tb.x, g_ov.tb.y, g_ov.tb.w, g_ov.tb.h, 10);
+    cairo_set_source_rgba(cr, 0.09, 0.10, 0.14, 0.95); cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1, 1, 1, 0.14); cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
 
     for (int i = 0; i < BTN_COUNT; i++) {
         TbBtn *b = &g_ov.tb.btns[i];
         if (b->is_sep) {
-            cairo_set_source_rgba(cr, 1, 1, 1, 0.16); cairo_set_line_width(cr, 1.0);
-            cairo_move_to(cr, b->x + b->w * 0.5, b->y + 6);
-            cairo_line_to(cr, b->x + b->w * 0.5, b->y + b->h - 6); cairo_stroke(cr);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.14); cairo_set_line_width(cr, 1.0);
+            cairo_move_to(cr, b->x + b->w * 0.5, b->y + 7);
+            cairo_line_to(cr, b->x + b->w * 0.5, b->y + b->h - 7); cairo_stroke(cr);
             continue;
         }
         bool active = false;
@@ -808,11 +977,20 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
         else if (b->id == BTN_BEAUTIFY && g_ov.beautify) active = true;
         else if (b->id == BTN_2X && g_ov.upscale_2x) active = true;
 
-        if (active) {
-            round_rect_path(cr, b->x + 1, b->y + 1, b->w - 2, b->h - 2, 5);
-            cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.25); cairo_fill(cr);
+        if (b->id == BTN_DONE) {
+            round_rect_path(cr, b->x + 1, b->y + 2, b->w - 2, b->h - 4, 6);
+            cairo_set_source_rgba(cr, 0.16, 0.72, 0.38, i == g_ov.tb.hover_idx ? 0.38 : 0.22);
+            cairo_fill_preserve(cr);
+            cairo_set_source_rgba(cr, 0.24, 0.85, 0.48, 0.55);
+            cairo_set_line_width(cr, 0.8); cairo_stroke(cr);
+        } else if (active) {
+            round_rect_path(cr, b->x + 1, b->y + 1, b->w - 2, b->h - 2, 6);
+            cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.28);
+            cairo_fill_preserve(cr);
+            cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.62);
+            cairo_set_line_width(cr, 0.9); cairo_stroke(cr);
         } else if (i == g_ov.tb.hover_idx) {
-            round_rect_path(cr, b->x + 1, b->y + 1, b->w - 2, b->h - 2, 5);
+            round_rect_path(cr, b->x + 1, b->y + 1, b->w - 2, b->h - 2, 6);
             cairo_set_source_rgba(cr, 1, 1, 1, 0.12); cairo_fill(cr);
         }
         draw_tb_icon(cr, b->id, b->x + b->w * 0.5, b->y + b->h * 0.5, active);
@@ -826,64 +1004,88 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
             pango_layout_set_font_description(lo, fd);
             pango_layout_set_text(lo, hb->tooltip, -1);
             int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
-            int px = hb->x + hb->w / 2 - (tw + 12) / 2;
+            int px = hb->x + hb->w / 2 - (tw + 14) / 2;
             if (px < 4) px = 4;
-            if (px + tw + 12 > g_ov.screen_bounds.w - 4) px = g_ov.screen_bounds.w - tw - 16;
+            if (px + tw + 14 > g_ov.screen_bounds.w - 4) px = g_ov.screen_bounds.w - tw - 18;
             int py = g_ov.tb.y - th - 12;
-            if (py < 4) py = g_ov.tb.y + g_ov.tb.h + 6;
-            round_rect_path(cr, px, py, tw + 12, th + 6, 4);
-            cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.95); cairo_fill(cr);
+            if (py < 4) py = g_ov.tb.y + g_ov.tb.h + 8;
+            round_rect_path(cr, px, py, tw + 14, th + 6, 5);
+            cairo_set_source_rgba(cr, 0.06, 0.07, 0.10, 0.96); cairo_fill_preserve(cr);
+            cairo_set_source_rgba(cr, 1, 1, 1, 0.12); cairo_set_line_width(cr, 0.8); cairo_stroke(cr);
             cairo_set_source_rgb(cr, 0.95, 0.97, 1.0);
-            cairo_move_to(cr, px + 6, py + 3); pango_cairo_show_layout(cr, lo);
+            cairo_move_to(cr, px + 7, py + 3); pango_cairo_show_layout(cr, lo);
             pango_font_description_free(fd); g_object_unref(lo);
         }
     }
 
     if (g_ov.sb.visible) {
-        round_rect_path(cr, g_ov.sb.x, g_ov.sb.y, g_ov.sb.w, g_ov.sb.h, 7);
-        cairo_set_source_rgba(cr, 0.11, 0.12, 0.16, 0.94); cairo_fill_preserve(cr);
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.15); cairo_set_line_width(cr, 1); cairo_stroke(cr);
+        ToolType st = active_style_tool();
+        round_rect_path(cr, g_ov.sb.x, g_ov.sb.y + 2, g_ov.sb.w, g_ov.sb.h, 8);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.30); cairo_fill(cr);
+        round_rect_path(cr, g_ov.sb.x, g_ov.sb.y, g_ov.sb.w, g_ov.sb.h, 8);
+        cairo_set_source_rgba(cr, 0.09, 0.10, 0.14, 0.95); cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.14); cairo_set_line_width(cr, 1); cairo_stroke(cr);
 
-        int dx = g_ov.sb.x + 18, cy = g_ov.sb.y + g_ov.sb.h / 2;
-        for (int i = 0; i < 3; i++) {
-            double rad = 3.0 + i * 2.2;
-            bool sel = fabs(g_ov.thickness - THICKNESS_LEVELS[i]) < 0.8;
-            if (sel) {
-                cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.35);
-                cairo_arc(cr, dx + i * 22, cy, 9.5, 0, 2 * M_PI); cairo_fill(cr);
+        /* Pointer notch toward toolbar */
+        double nx = g_ov.sb.x + 28;
+        bool below = (g_ov.sb.y > g_ov.tb.y);
+        cairo_move_to(cr, nx - 6, below ? g_ov.sb.y : g_ov.sb.y + g_ov.sb.h);
+        cairo_line_to(cr, nx, below ? g_ov.sb.y - 5 : g_ov.sb.y + g_ov.sb.h + 5);
+        cairo_line_to(cr, nx + 6, below ? g_ov.sb.y : g_ov.sb.y + g_ov.sb.h);
+        cairo_close_path(cr);
+        cairo_set_source_rgba(cr, 0.09, 0.10, 0.14, 0.95); cairo_fill(cr);
+
+        int dx = g_ov.sb.x + 20, cy = g_ov.sb.y + g_ov.sb.h / 2;
+        if (st == TOOL_TEXT) {
+            PangoLayout *lo = pango_cairo_create_layout(cr);
+            PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 9");
+            pango_layout_set_font_description(lo, fd);
+            char fs_lbl[16]; snprintf(fs_lbl, sizeof(fs_lbl), "%dpx", g_ov.font_size);
+            pango_layout_set_text(lo, fs_lbl, -1);
+            int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
+            cairo_set_source_rgba(cr, 0.90, 0.94, 1.0, 0.95);
+            cairo_move_to(cr, g_ov.sb.x + 14, cy - th / 2); pango_cairo_show_layout(cr, lo);
+            pango_font_description_free(fd); g_object_unref(lo);
+        } else {
+            for (int i = 0; i < 3; i++) {
+                double rad = 3.0 + i * 2.2;
+                bool sel = fabs(g_ov.thickness - THICKNESS_LEVELS[i]) < 0.8;
+                if (sel) {
+                    cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.35);
+                    cairo_arc(cr, dx + i * 24, cy, 10.5, 0, 2 * M_PI); cairo_fill(cr);
+                }
+                cairo_set_source_rgba(cr, 0.92, 0.94, 0.97, sel ? 1.0 : 0.65);
+                cairo_arc(cr, dx + i * 24, cy, rad, 0, 2 * M_PI); cairo_fill(cr);
             }
-            cairo_set_source_rgba(cr, 0.92, 0.94, 0.97, sel ? 1.0 : 0.65);
-            cairo_arc(cr, dx + i * 22, cy, rad, 0, 2 * M_PI); cairo_fill(cr);
         }
-        int sx = g_ov.sb.x + 76;
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.16);
-        cairo_move_to(cr, sx, g_ov.sb.y + 8); cairo_line_to(cr, sx, g_ov.sb.y + g_ov.sb.h - 8); cairo_stroke(cr);
+        int sx = g_ov.sb.x + 86;
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.14);
+        cairo_move_to(cr, sx, g_ov.sb.y + 9); cairo_line_to(cr, sx, g_ov.sb.y + g_ov.sb.h - 9); cairo_stroke(cr);
 
-        int px0 = sx + 14;
+        int px0 = sx + 16;
         for (int i = 0; i < 9; i++) {
-            int cx = px0 + i * 24;
+            int cx = px0 + i * 25;
             bool sel = (fabs(g_ov.cur_color.r - PALETTE[i].r) < 0.02 &&
                         fabs(g_ov.cur_color.g - PALETTE[i].g) < 0.02 &&
                         fabs(g_ov.cur_color.b - PALETTE[i].b) < 0.02);
             cairo_set_source_rgba(cr, PALETTE[i].r, PALETTE[i].g, PALETTE[i].b, 1.0);
-            cairo_arc(cr, cx, cy, sel ? 8.0 : 6.5, 0, 2 * M_PI); cairo_fill_preserve(cr);
+            cairo_arc(cr, cx, cy, sel ? 8.5 : 6.8, 0, 2 * M_PI); cairo_fill_preserve(cr);
             cairo_set_source_rgba(cr, sel ? 0.13 : 1.0, sel ? 0.65 : 1.0, sel ? 0.95 : 1.0, sel ? 1.0 : 0.45);
-            cairo_set_line_width(cr, sel ? 2.0 : 1.0); cairo_stroke(cr);
+            cairo_set_line_width(cr, sel ? 2.2 : 1.0); cairo_stroke(cr);
         }
-        if (g_ov.tool == TOOL_RECT || g_ov.tool == TOOL_ELLIPSE ||
-            g_ov.tool == TOOL_SPOTLIGHT || g_ov.tool == TOOL_MAGNIFIER) {
-            int fx = g_ov.sb.x + g_ov.sb.w - 30;
-            round_rect_path(cr, fx, cy - 10, 20, 20, 4);
+        if (st == TOOL_RECT || st == TOOL_ELLIPSE || st == TOOL_SPOTLIGHT || st == TOOL_MAGNIFIER) {
+            int fx = g_ov.sb.x + g_ov.sb.w - 32;
+            round_rect_path(cr, fx, cy - 11, 22, 22, 5);
             cairo_set_source_rgba(cr, g_ov.filled ? 0.13 : 1.0, g_ov.filled ? 0.65 : 1.0,
-                                  g_ov.filled ? 0.95 : 1.0, g_ov.filled ? 0.85 : 0.18);
+                                  g_ov.filled ? 0.95 : 1.0, g_ov.filled ? 0.85 : 0.16);
             cairo_fill(cr);
-            if (g_ov.tool == TOOL_SPOTLIGHT || g_ov.tool == TOOL_MAGNIFIER) {
+            if (st == TOOL_SPOTLIGHT || st == TOOL_MAGNIFIER) {
                 cairo_set_source_rgb(cr, 1, 1, 1);
-                if (g_ov.filled) { cairo_rectangle(cr, fx + 5, cy - 5, 10, 10); }
-                else { cairo_arc(cr, fx + 10, cy, 5, 0, 2 * M_PI); }
+                if (g_ov.filled) { cairo_rectangle(cr, fx + 6, cy - 5, 10, 10); }
+                else { cairo_arc(cr, fx + 11, cy, 5, 0, 2 * M_PI); }
                 cairo_set_line_width(cr, 1.5); cairo_stroke(cr);
             } else {
-                cairo_rectangle(cr, fx + 5, cy - 5, 10, 10);
+                cairo_rectangle(cr, fx + 6, cy - 5, 10, 10);
                 cairo_set_source_rgb(cr, 1, 1, 1);
                 if (g_ov.filled) cairo_fill(cr);
                 else { cairo_set_line_width(cr, 1.4); cairo_stroke(cr); }
@@ -917,12 +1119,57 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         cairo_fill(cr);
     }
 
+    /* Pre-selection crosshair guide lines */
+    if (!g_ov.has_sel && g_ov.mode != OVERLAY_COLOR) {
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.32);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, 0, g_ov.my + 0.5); cairo_line_to(cr, sw, g_ov.my + 0.5);
+        cairo_move_to(cr, g_ov.mx + 0.5, 0); cairo_line_to(cr, g_ov.mx + 0.5, sh);
+        cairo_stroke(cr);
+        cairo_restore(cr);
+    }
+
     if (g_ov.has_sel) {
         cairo_save(cr);
         cairo_rectangle(cr, g_ov.sel.x, g_ov.sel.y, g_ov.sel.w, g_ov.sel.h);
         cairo_clip(cr);
-        annot_render_all(cr, g_ov.bg, &g_ov.annots, 0, 0);
+        if (g_ov.editing_text_idx >= 0 && g_ov.editing_text_idx < g_ov.annots.count) {
+            /* Render without the currently-edited text annotation to avoid double text */
+            AnnotList tmp = g_ov.annots;
+            int skip = g_ov.editing_text_idx;
+            /* Unified spotlight veil */
+            int spots = 0;
+            for (int i = 0; i < tmp.count; i++) if (tmp.items[i].type == TOOL_SPOTLIGHT) spots++;
+            if (spots > 0) {
+                cairo_save(cr);
+                cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                cairo_set_source_rgba(cr, 0, 0, 0, 0.58);
+                cairo_rectangle(cr, 0, 0, sw, sh);
+                for (int i = 0; i < tmp.count; i++) {
+                    if (tmp.items[i].type == TOOL_SPOTLIGHT) {
+                        double rx = fmin(tmp.items[i].x1, tmp.items[i].x2);
+                        double ry = fmin(tmp.items[i].y1, tmp.items[i].y2);
+                        double rw = fabs(tmp.items[i].x2 - tmp.items[i].x1);
+                        double rh = fabs(tmp.items[i].y2 - tmp.items[i].y1);
+                        if (rw >= 2.0 && rh >= 2.0) cairo_rectangle(cr, rx, ry, rw, rh);
+                    }
+                }
+                cairo_fill(cr);
+                cairo_restore(cr);
+            }
+            for (int i = 0; i < tmp.count; i++) {
+                if (i == skip) continue;
+                annot_render_item(cr, g_ov.bg, &tmp.items[i], 0, 0);
+            }
+        } else {
+            annot_render_all(cr, g_ov.bg, &g_ov.annots, 0, 0);
+        }
         if (g_ov.has_draft) annot_render_item(cr, g_ov.bg, &g_ov.draft, 0, 0);
+        if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count &&
+            g_ov.sel_annot_idx != g_ov.editing_text_idx) {
+            annot_render_selection(cr, &g_ov.annots.items[g_ov.sel_annot_idx], 0, 0);
+        }
         cairo_restore(cr);
     }
 
@@ -1058,29 +1305,102 @@ static bool handle_toolbar_click(int mx, int my) {
 
     if (g_ov.sb.visible && mx >= g_ov.sb.x && mx <= g_ov.sb.x + g_ov.sb.w &&
         my >= g_ov.sb.y && my <= g_ov.sb.y + g_ov.sb.h) {
-        int cy = g_ov.sb.y + g_ov.sb.h / 2, dx = g_ov.sb.x + 18;
-        for (int i = 0; i < 3; i++) {
-            if (hypot(mx - (dx + i * 22), my - cy) <= 10.5) {
-                g_ov.thickness = THICKNESS_LEVELS[i]; g_ov.font_size = 14 + i * 5;
+        int cy = g_ov.sb.y + g_ov.sb.h / 2, dx = g_ov.sb.x + 20;
+        ToolType st = active_style_tool();
+        Annotation *sel_a = (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count)
+                                ? &g_ov.annots.items[g_ov.sel_annot_idx] : NULL;
+        if (st != TOOL_TEXT) {
+            for (int i = 0; i < 3; i++) {
+                if (hypot(mx - (dx + i * 24), my - cy) <= 11.5) {
+                    g_ov.thickness = THICKNESS_LEVELS[i]; g_ov.font_size = 14 + i * 5;
+                    if (sel_a) sel_a->thickness = g_ov.thickness;
+                    gtk_widget_queue_draw(g_ov.area); return true;
+                }
+            }
+        }
+        int px0 = g_ov.sb.x + 102;
+        for (int i = 0; i < 9; i++) {
+            if (hypot(mx - (px0 + i * 25), my - cy) <= 11.5) {
+                g_ov.cur_color = PALETTE[i];
+                if (sel_a) sel_a->color = g_ov.cur_color;
+                if (g_ov.text_active) apply_text_view_css();
                 gtk_widget_queue_draw(g_ov.area); return true;
             }
         }
-        int px0 = g_ov.sb.x + 90;
-        for (int i = 0; i < 9; i++) {
-            if (hypot(mx - (px0 + i * 24), my - cy) <= 10.5) {
-                g_ov.cur_color = PALETTE[i]; gtk_widget_queue_draw(g_ov.area); return true;
-            }
-        }
-        if (g_ov.tool == TOOL_RECT || g_ov.tool == TOOL_ELLIPSE ||
-            g_ov.tool == TOOL_SPOTLIGHT || g_ov.tool == TOOL_MAGNIFIER) {
-            int fx = g_ov.sb.x + g_ov.sb.w - 30;
-            if (mx >= fx && mx <= fx + 22 && my >= cy - 12 && my <= cy + 12) {
-                g_ov.filled = !g_ov.filled; gtk_widget_queue_draw(g_ov.area); return true;
+        if (st == TOOL_RECT || st == TOOL_ELLIPSE || st == TOOL_SPOTLIGHT || st == TOOL_MAGNIFIER) {
+            int fx = g_ov.sb.x + g_ov.sb.w - 32;
+            if (mx >= fx && mx <= fx + 24 && my >= cy - 13 && my <= cy + 13) {
+                g_ov.filled = !g_ov.filled;
+                if (sel_a) sel_a->filled = g_ov.filled;
+                gtk_widget_queue_draw(g_ov.area); return true;
             }
         }
         return true;
     }
     return false;
+}
+
+static void sync_style_from_annot(const Annotation *a) {
+    if (!a) return;
+    g_ov.cur_color = a->color;
+    if (a->thickness > 0.5) g_ov.thickness = a->thickness;
+    if (a->font_size > 0) g_ov.font_size = a->font_size;
+    g_ov.filled = a->filled;
+}
+
+static void update_hover_cursor(int mx, int my) {
+    if (g_ov.drag == DRAG_MOVE_SEL || g_ov.drag == DRAG_MOVE_ANNOT) {
+        overlay_set_cursor("grabbing");
+        return;
+    }
+    if (g_ov.drag == DRAG_RESIZE_SEL || g_ov.drag == DRAG_RESIZE_ANNOT) {
+        return;
+    }
+    if (g_ov.tb.visible && mx >= g_ov.tb.x && mx <= g_ov.tb.x + g_ov.tb.w &&
+        my >= g_ov.tb.y && my <= g_ov.tb.y + g_ov.tb.h) {
+        overlay_set_cursor("pointer"); return;
+    }
+    if (g_ov.sb.visible && mx >= g_ov.sb.x && mx <= g_ov.sb.x + g_ov.sb.w &&
+        my >= g_ov.sb.y && my <= g_ov.sb.y + g_ov.sb.h) {
+        overlay_set_cursor("pointer"); return;
+    }
+    if (g_ov.qr_found && g_ov.has_sel && my >= g_ov.qr_by && my <= g_ov.qr_by + g_ov.qr_bh &&
+        mx >= g_ov.qr_bx && mx <= g_ov.qr_bx + g_ov.qr_bw) {
+        overlay_set_cursor("pointer"); return;
+    }
+    if (g_ov.has_sel) {
+        int rh = hit_resize_handle(mx, my);
+        if (rh >= 0) {
+            static const char *const HCUR[8] = {
+                "nwse-resize", "ns-resize", "nesw-resize", "ew-resize",
+                "nwse-resize", "ns-resize", "nesw-resize", "ew-resize"
+            };
+            overlay_set_cursor(HCUR[rh]);
+            return;
+        }
+        if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
+            int ah = annot_hit_handle(&g_ov.annots.items[g_ov.sel_annot_idx], mx, my, 9.0);
+            if (ah >= 0) {
+                Annotation *sa = &g_ov.annots.items[g_ov.sel_annot_idx];
+                if (sa->type == TOOL_LINE || sa->type == TOOL_ARROW || sa->type == TOOL_MAGNIFIER)
+                    overlay_set_cursor("move");
+                else
+                    overlay_set_cursor((ah == 0 || ah == 2) ? "nwse-resize" : "nesw-resize");
+                return;
+            }
+        }
+        bool inside = (mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
+                       my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h);
+        if (inside) {
+            if (g_ov.tool == TOOL_TEXT) { overlay_set_cursor("text"); return; }
+            if (g_ov.tool == TOOL_SELECT) { overlay_set_cursor("move"); return; }
+            if (g_ov.tool == TOOL_NONE) {
+                overlay_set_cursor("move");
+                return;
+            }
+        }
+    }
+    overlay_set_cursor("crosshair");
 }
 
 static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
@@ -1090,9 +1410,10 @@ static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
 
     if (ev->button == 3) {
         if (g_ov.text_active) {
-            g_ov.text_active = false; gtk_widget_hide(g_ov.text_entry); gtk_widget_grab_focus(g_ov.area);
+            cancel_text_entry();
         } else if (g_ov.has_sel) {
-            g_ov.has_sel = false; g_ov.tool = TOOL_NONE; g_ov.qr_found = false; annot_clear(&g_ov.annots);
+            g_ov.has_sel = false; g_ov.tool = TOOL_NONE; g_ov.qr_found = false;
+            g_ov.sel_annot_idx = -1; annot_clear(&g_ov.annots);
         } else { close_overlay(); return TRUE; }
         gtk_widget_queue_draw(g_ov.area);
         return TRUE;
@@ -1109,39 +1430,75 @@ static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
     if (handle_qr_banner_click(mx, my)) return TRUE;
     if (handle_toolbar_click(mx, my)) return TRUE;
 
-    if (ev->type == GDK_2BUTTON_PRESS && g_ov.has_sel && g_ov.tool == TOOL_NONE &&
-        mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
-        my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h) {
-        finish_export(g_app.cfg.copy_mode);
+    /* Commit active text box if user clicked anywhere on canvas outside it */
+    if (g_ov.text_active) {
+        commit_text_entry();
         return TRUE;
     }
 
     if (g_ov.has_sel) {
-        if (g_ov.tool == TOOL_SELECT) {
+        /* 1. Double-click existing text annotation to re-edit in place */
+        if (ev->type == GDK_2BUTTON_PRESS &&
+            (g_ov.tool == TOOL_NONE || g_ov.tool == TOOL_SELECT || g_ov.tool == TOOL_TEXT)) {
+            int hit = annot_hit_index(&g_ov.annots, mx, my, 10.0);
+            if (hit >= 0 && g_ov.annots.items[hit].type == TOOL_TEXT) {
+                g_ov.sel_annot_idx = hit;
+                open_text_entry(g_ov.annots.items[hit].x1, g_ov.annots.items[hit].y1, hit);
+                return TRUE;
+            }
+            if (g_ov.tool == TOOL_NONE &&
+                mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
+                my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h) {
+                finish_export(g_app.cfg.copy_mode);
+                return TRUE;
+            }
+        }
+
+        /* 2. Selected annotation resize handle (always prioritized when active) */
+        if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
+            int ah = annot_hit_handle(&g_ov.annots.items[g_ov.sel_annot_idx], mx, my, 9.0);
+            if (ah >= 0) {
+                g_ov.drag = DRAG_RESIZE_ANNOT;
+                g_ov.annot_handle = ah;
+                return TRUE;
+            }
+        }
+
+        /* 3. Always allow resizing the selection crop handles/edges even while drawing */
+        int rh = hit_resize_handle(mx, my);
+        if (rh >= 0) {
+            g_ov.drag = DRAG_RESIZE_SEL; g_ov.resize_handle = rh;
+            g_ov.press_x = mx; g_ov.press_y = my; g_ov.orig_sel = g_ov.sel;
+            return TRUE;
+        }
+
+        bool inside = (mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
+                       my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h);
+
+        /* 4. Selecting/moving existing annotations in TOOL_SELECT or TOOL_NONE */
+        if (g_ov.tool == TOOL_SELECT || g_ov.tool == TOOL_NONE) {
             int hit = annot_hit_index(&g_ov.annots, mx, my, 10.0);
             if (hit >= 0) {
                 g_ov.sel_annot_idx = hit;
+                sync_style_from_annot(&g_ov.annots.items[hit]);
                 g_ov.drag = DRAG_MOVE_ANNOT;
+                overlay_set_cursor("grabbing");
+                gtk_widget_queue_draw(g_ov.area);
                 return TRUE;
             }
-            g_ov.sel_annot_idx = -1;
-        }
-        if (g_ov.tool == TOOL_NONE || g_ov.tool == TOOL_SELECT) {
-            int rh = hit_resize_handle(mx, my);
-            if (rh >= 0) {
-                g_ov.drag = DRAG_RESIZE_SEL; g_ov.resize_handle = rh;
-                g_ov.press_x = mx; g_ov.press_y = my; g_ov.orig_sel = g_ov.sel;
-                return TRUE;
+            if (g_ov.sel_annot_idx >= 0) {
+                g_ov.sel_annot_idx = -1;
+                gtk_widget_queue_draw(g_ov.area);
             }
-            if (mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
-                my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h) {
+            if (inside) {
                 g_ov.drag = DRAG_MOVE_SEL;
                 g_ov.press_x = mx; g_ov.press_y = my; g_ov.orig_sel = g_ov.sel;
+                overlay_set_cursor("grabbing");
                 return TRUE;
             }
-        } else if (mx >= g_ov.sel.x && mx <= g_ov.sel.x + g_ov.sel.w &&
-                   my >= g_ov.sel.y && my <= g_ov.sel.y + g_ov.sel.h) {
-            if (g_ov.tool == TOOL_TEXT) { open_text_entry(mx, my); return TRUE; }
+        } else if (inside) {
+            g_ov.sel_annot_idx = -1;
+            if (g_ov.tool == TOOL_TEXT) { open_text_entry(mx, my, -1); return TRUE; }
             if (g_ov.tool == TOOL_NUMBER) {
                 Annotation a = {0};
                 a.type = TOOL_NUMBER; a.color = g_ov.cur_color; a.thickness = g_ov.thickness;
@@ -1167,9 +1524,15 @@ static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
             gtk_widget_queue_draw(g_ov.area);
             return TRUE;
         }
+
+        /* 5. Non-destructive protection: never wipe selection or annotations on stray outside click */
+        if (g_ov.annots.count > 0 || g_ov.tool != TOOL_NONE) {
+            g_ov.sel_annot_idx = -1;
+            gtk_widget_queue_draw(g_ov.area);
+            return TRUE;
+        }
     }
 
-    commit_text_entry();
     g_ov.drag = DRAG_SELECT; g_ov.press_x = mx; g_ov.press_y = my;
     g_ov.has_sel = false; g_ov.qr_found = false; g_ov.tool = TOOL_NONE;
     g_ov.sel_annot_idx = -1; annot_clear(&g_ov.annots);
@@ -1206,9 +1569,17 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
         g_ov.sel = normalize_rect(x1, y1, x2, y2);
     } else if (g_ov.drag == DRAG_MOVE_ANNOT && g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
         annot_translate(&g_ov.annots.items[g_ov.sel_annot_idx], (double)dmx, (double)dmy);
+    } else if (g_ov.drag == DRAG_RESIZE_ANNOT && g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
+        annot_move_handle(&g_ov.annots.items[g_ov.sel_annot_idx], g_ov.annot_handle, (double)mx, (double)my);
     } else if (g_ov.drag == DRAG_ANNOT && g_ov.has_draft) {
         g_ov.draft.x2 = mx; g_ov.draft.y2 = my;
-        if (g_ov.draft.type == TOOL_PEN || g_ov.draft.type == TOOL_HIGHLIGHTER) annot_item_add_pt(&g_ov.draft, mx, my);
+        if (g_ov.draft.type == TOOL_PEN || g_ov.draft.type == TOOL_HIGHLIGHTER) {
+            if (g_ov.draft.pt_count == 0 ||
+                hypot(mx - g_ov.draft.pts[g_ov.draft.pt_count - 1].x,
+                      my - g_ov.draft.pts[g_ov.draft.pt_count - 1].y) >= 2.0) {
+                annot_item_add_pt(&g_ov.draft, mx, my);
+            }
+        }
     } else {
         if (!g_ov.has_sel) {
             if (g_ov.win_detect_disabled) g_ov.hover_win = (Rect){0};
@@ -1223,6 +1594,7 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
             }
         }
         g_ov.tb.hover_idx = nh;
+        update_hover_cursor(mx, my);
     }
     gtk_widget_queue_draw(g_ov.area);
     return TRUE;
@@ -1251,7 +1623,7 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
     } else if (g_ov.drag == DRAG_MOVE_SEL || g_ov.drag == DRAG_RESIZE_SEL) {
         g_ov.drag = DRAG_NONE;
         if (g_ov.has_sel) { g_last_sel = g_ov.sel; run_qr_check(); }
-    } else if (g_ov.drag == DRAG_MOVE_ANNOT) {
+    } else if (g_ov.drag == DRAG_MOVE_ANNOT || g_ov.drag == DRAG_RESIZE_ANNOT) {
         g_ov.drag = DRAG_NONE;
     } else if (g_ov.drag == DRAG_ANNOT && g_ov.has_draft) {
         g_ov.draft.x2 = mx; g_ov.draft.y2 = my;
@@ -1259,19 +1631,26 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
         annot_item_free(&g_ov.draft);
         g_ov.has_draft = false; g_ov.drag = DRAG_NONE;
     }
+    update_hover_cursor(mx, my);
     gtk_widget_queue_draw(g_ov.area);
     return TRUE;
 }
 
 static gboolean on_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer data) {
     (void)w; (void)data;
-    if (is_draw_tool(g_ov.tool)) {
+    if (subbar_should_show()) {
+        Annotation *sel_a = (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count)
+                                ? &g_ov.annots.items[g_ov.sel_annot_idx] : NULL;
         if (ev->direction == GDK_SCROLL_UP) {
             g_ov.thickness = fmin(14.0, g_ov.thickness + 1.0);
             g_ov.font_size = g_ov.font_size < 48 ? g_ov.font_size + 2 : 48;
         } else if (ev->direction == GDK_SCROLL_DOWN) {
             g_ov.thickness = fmax(1.0, g_ov.thickness - 1.0);
             g_ov.font_size = g_ov.font_size > 10 ? g_ov.font_size - 2 : 10;
+        }
+        if (sel_a) {
+            sel_a->thickness = g_ov.thickness;
+            if (sel_a->type == TOOL_TEXT) sel_a->font_size = g_ov.font_size;
         }
         gtk_widget_queue_draw(g_ov.area);
     }
@@ -1286,8 +1665,8 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     guint kv = ev->keyval;
 
     if (g_ov.text_active) {
-        if (kv == GDK_KEY_Escape) { g_ov.text_active = false; gtk_widget_hide(g_ov.text_entry); gtk_widget_grab_focus(g_ov.area); return TRUE; }
-        if (kv == GDK_KEY_Return || kv == GDK_KEY_KP_Enter) { commit_text_entry(); return TRUE; }
+        if (kv == GDK_KEY_Escape) { cancel_text_entry(); return TRUE; }
+        if (ctrl && (kv == GDK_KEY_Return || kv == GDK_KEY_KP_Enter)) { commit_text_entry(); return TRUE; }
         return FALSE;
     }
 
@@ -1369,11 +1748,12 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         g_ov.hide_toolbar = !g_ov.hide_toolbar;
         gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
-    if (kv == GDK_KEY_Delete && g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
-        annot_item_free(&g_ov.annots.items[g_ov.sel_annot_idx]);
-        memmove(&g_ov.annots.items[g_ov.sel_annot_idx], &g_ov.annots.items[g_ov.sel_annot_idx + 1],
-                (size_t)(g_ov.annots.count - g_ov.sel_annot_idx - 1) * sizeof(Annotation));
-        g_ov.annots.count--; g_ov.sel_annot_idx = -1; gtk_widget_queue_draw(g_ov.area); return TRUE;
+    if ((kv == GDK_KEY_Delete || kv == GDK_KEY_BackSpace) &&
+        g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count) {
+        annot_delete_at(&g_ov.annots, g_ov.sel_annot_idx);
+        g_ov.sel_annot_idx = -1;
+        gtk_widget_queue_draw(g_ov.area);
+        return TRUE;
     }
 
     /* Selection nudge / shrink (Shift+Arrow) / expand (Ctrl+Arrow) */
@@ -1435,25 +1815,61 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     return FALSE;
 }
 
-static void on_text_activate(GtkEntry *e, gpointer data) { (void)e; (void)data; commit_text_entry(); }
+static bool overlay_try_grab_kbd(void) {
+    if (!g_app.overlay_active || !g_ov.win) return true;
+    GdkWindow *gw = gtk_widget_get_window(g_ov.win);
+    if (!gw) return false;
+    Display *dpy = GDK_DISPLAY_XDISPLAY(gdk_window_get_display(gw));
+    if (!dpy) return false;
+    Window xid = GDK_WINDOW_XID(gw);
+    XSetInputFocus(dpy, xid, RevertToPointerRoot, CurrentTime);
+    int res = XGrabKeyboard(dpy, xid, True, GrabModeAsync, GrabModeAsync, CurrentTime);
+    XFlush(dpy);
+    if (res == GrabSuccess) {
+        g_ov.kbd_grabbed = true;
+        return true;
+    }
+    return false;
+}
+
+static gboolean overlay_grab_retry_cb(gpointer d) {
+    (void)d;
+    if (!g_app.overlay_active) { g_ov.grab_timer_id = 0; return G_SOURCE_REMOVE; }
+    if (overlay_try_grab_kbd() || ++g_ov.grab_retries >= 15) {
+        g_ov.grab_timer_id = 0;
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+static gboolean on_text_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
+    (void)w; (void)data;
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    if (ev->keyval == GDK_KEY_Escape) { cancel_text_entry(); return TRUE; }
+    if (ctrl && (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter)) {
+        commit_text_entry(); return TRUE;
+    }
+    return FALSE;
+}
 
 void overlay_start(OverlayMode mode) {
     if (g_app.overlay_active || g_app.longshot_active || g_app.recorder_active) return;
     memset(&g_ov, 0, sizeof(g_ov));
     g_ov.mode = mode;
     g_ov.cur_color = PALETTE[0];
-    g_ov.thickness = 3.0;
+    g_ov.thickness = 4.0;
     g_ov.font_size = 19;
     g_ov.upscale_2x = g_app.cfg.upscale_2x;
     g_ov.beautify = g_app.cfg.beautify_enabled;
     g_ov.tb.hover_idx = -1;
     g_ov.sel_annot_idx = -1;
+    g_ov.editing_text_idx = -1;
     annot_init(&g_ov.annots);
 
     capture_list_window_rects(&g_ov.win_rects);
     g_ov.bg = capture_screen_shm(&g_ov.screen_bounds);
     if (!g_ov.bg) { sholuna_notify("Sholuna 错误", "无法抓取 X11 屏幕画面"); return; }
-    snapshot_push_surface(g_ov.bg);
+    snapshot_push_surface_async(g_ov.bg);
 
     Display *dpy = capture_xdisplay();
     if (dpy) {
@@ -1465,16 +1881,11 @@ void overlay_start(OverlayMode mode) {
     }
 
     g_app.overlay_active = true;
-    g_ov.win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    g_ov.win = gtk_window_new(GTK_WINDOW_POPUP);
     gtk_window_set_title(GTK_WINDOW(g_ov.win), "Sholuna Overlay");
-    gtk_window_set_decorated(GTK_WINDOW(g_ov.win), FALSE);
-    gtk_window_set_keep_above(GTK_WINDOW(g_ov.win), TRUE);
-    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(g_ov.win), TRUE);
-    gtk_window_set_skip_pager_hint(GTK_WINDOW(g_ov.win), TRUE);
-    gtk_window_set_accept_focus(GTK_WINDOW(g_ov.win), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(g_ov.win), g_ov.screen_bounds.w, g_ov.screen_bounds.h);
+    gtk_widget_set_size_request(g_ov.win, g_ov.screen_bounds.w, g_ov.screen_bounds.h);
     gtk_window_move(GTK_WINDOW(g_ov.win), 0, 0);
-    gtk_window_fullscreen(GTK_WINDOW(g_ov.win));
 
     g_ov.fixed = gtk_fixed_new();
     g_ov.area = gtk_drawing_area_new();
@@ -1483,13 +1894,15 @@ void overlay_start(OverlayMode mode) {
     gtk_widget_add_events(g_ov.area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
                           GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_KEY_PRESS_MASK);
 
-    g_ov.text_entry = gtk_entry_new();
-    gtk_entry_set_has_frame(GTK_ENTRY(g_ov.text_entry), FALSE);
-    gtk_entry_set_width_chars(GTK_ENTRY(g_ov.text_entry), 18);
-    g_signal_connect(g_ov.text_entry, "activate", G_CALLBACK(on_text_activate), NULL);
+    g_ov.text_view = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(g_ov.text_view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(g_ov.text_view), FALSE);
+    g_signal_connect(g_ov.text_view, "key-press-event", G_CALLBACK(on_text_key_press), NULL);
+    g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view)),
+                     "changed", G_CALLBACK(on_text_buf_changed), NULL);
 
     gtk_fixed_put(GTK_FIXED(g_ov.fixed), g_ov.area, 0, 0);
-    gtk_fixed_put(GTK_FIXED(g_ov.fixed), g_ov.text_entry, 0, 0);
+    gtk_fixed_put(GTK_FIXED(g_ov.fixed), g_ov.text_view, 0, 0);
     gtk_container_add(GTK_CONTAINER(g_ov.win), g_ov.fixed);
 
     g_signal_connect(g_ov.area, "draw", G_CALLBACK(on_draw), NULL);
@@ -1502,16 +1915,19 @@ void overlay_start(OverlayMode mode) {
     gtk_widget_show(g_ov.area);
     gtk_widget_show(g_ov.fixed);
     gtk_widget_show(g_ov.win);
-    gtk_widget_hide(g_ov.text_entry);
+    gtk_widget_hide(g_ov.text_view);
 
+    gdk_display_flush(gdk_display_get_default());
     GdkWindow *gw = gtk_widget_get_window(g_ov.win);
     if (gw) {
         app_register_own_window(GDK_WINDOW_XID(gw));
-        GdkCursor *cur = gdk_cursor_new_from_name(gdk_window_get_display(gw), "crosshair");
-        if (cur) { gdk_window_set_cursor(gw, cur); g_object_unref(cur); }
+        overlay_set_cursor("crosshair");
     }
-    gtk_window_present(GTK_WINDOW(g_ov.win));
     gtk_widget_grab_focus(g_ov.area);
+    if (!overlay_try_grab_kbd()) {
+        g_ov.grab_retries = 0;
+        g_ov.grab_timer_id = g_timeout_add(25, overlay_grab_retry_cb, NULL);
+    }
 }
 
 /* ---- Delayed Capture Countdown HUD ---- */

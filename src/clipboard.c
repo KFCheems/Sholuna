@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <gdk/gdkx.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -277,6 +278,7 @@ static void cb_state_clear(void) {
     free(g_cb.file_uri);   g_cb.file_uri = NULL;
     free(g_cb.plain_text); g_cb.plain_text = NULL;
     g_cb.kind = CB_KIND_NONE;
+    malloc_trim(0);
 }
 
 static bool send_property_data(Display *dpy, Window req_win, Atom prop, Atom type,
@@ -588,6 +590,7 @@ void clipboard_cleanup(void) {
         XFlush(dpy);
         g_cb_win = None;
     }
+    malloc_trim(0);
 }
 
 static bool has_png_ext_ci(const char *p) {

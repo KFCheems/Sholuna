@@ -82,8 +82,13 @@ static void add_hk_menu_item(GtkWidget *menu, const char *name, const char *hk, 
 }
 
 void tray_rebuild_menu(void) {
-    if (!g_ind) return;
-    GtkWidget *menu = gtk_menu_new();
+    if (!g_ind || !g_menu) return;
+    GList *children = gtk_container_get_children(GTK_CONTAINER(g_menu));
+    for (GList *it = children; it != NULL; it = it->next) {
+        gtk_widget_destroy(GTK_WIDGET(it->data));
+    }
+    g_list_free(children);
+    GtkWidget *menu = g_menu;
     add_hk_menu_item(menu, "截图", g_app.cfg.hk_snip, G_CALLBACK(on_snip));
     add_hk_menu_item(menu, "截屏并直接复制", g_app.cfg.hk_snip_copy, G_CALLBACK(on_snip_copy));
     add_hk_menu_item(menu, "延时截图 (3秒)", g_app.cfg.hk_delay, G_CALLBACK(on_delay3));
@@ -173,9 +178,6 @@ void tray_rebuild_menu(void) {
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi_quit);
 
     gtk_widget_show_all(menu);
-    app_indicator_set_menu(g_ind, GTK_MENU(menu));
-    if (g_menu) gtk_widget_destroy(g_menu);
-    g_menu = menu;
 }
 
 typedef struct {
@@ -257,7 +259,7 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 2.2 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 3.0 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 700, 500);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
@@ -498,7 +500,7 @@ void tray_show_preferences(void) {
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 2.2", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 3.0", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -509,11 +511,14 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 2.2 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 3.0 高清无损截图贴图");
+    g_menu = gtk_menu_new();
+    g_object_ref_sink(g_menu);
+    app_indicator_set_menu(g_ind, GTK_MENU(g_menu));
     tray_rebuild_menu();
 }
 
 void tray_cleanup(void) {
-    if (g_menu) { gtk_widget_destroy(g_menu); g_menu = NULL; }
     if (g_ind) { g_object_unref(g_ind); g_ind = NULL; }
+    if (g_menu) { g_object_unref(g_menu); g_menu = NULL; }
 }

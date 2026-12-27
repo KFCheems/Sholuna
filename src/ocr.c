@@ -28,46 +28,126 @@ static void ocr_words_push(OcrWordList *list, OcrWord w) {
     list->words[list->count++] = w;
 }
 
-static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_scale, int *out_pad) {
-    int sh = cairo_image_surface_get_height(surf);
-    cairo_surface_t *work = NULL;
-    double scale = 1.0;
+static int cmp_int(const void *a, const void *b) {
+    return (*(const int *)a) - (*(const int *)b);
+}
 
-    if (sh < 320) {
-        cairo_surface_t *u2 = surface_upscale_2x_crisp(surf);
-        if (u2) {
-            /* 3x crisp scaling for small UI fonts boosts chi_sim LSTM accuracy sharply */
-            int w3 = cairo_image_surface_get_width(surf) * 3;
-            int h3 = sh * 3;
-            work = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w3, h3);
-            cairo_t *cr = cairo_create(work);
-            cairo_scale(cr, 1.5, 1.5);
-            cairo_set_source_surface(cr, u2, 0, 0);
-            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
-            cairo_paint(cr);
-            cairo_destroy(cr);
-            cairo_surface_destroy(u2);
-            scale = 3.0;
+static inline double px_luma(uint32_t px) {
+    return 0.299 * ((px >> 16) & 0xFFu) + 0.587 * ((px >> 8) & 0xFFu) + 0.114 * (px & 0xFFu);
+}
+
+static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_scale, int *out_pad) {
+    int sw = cairo_image_surface_get_width(surf);
+    int sh = cairo_image_surface_get_height(surf);
+    cairo_surface_t *norm = surface_clone_rgb24(surf);
+    if (!norm) return NULL;
+    cairo_surface_flush(norm);
+    uint8_t *ndata = cairo_image_surface_get_data(norm);
+    int nstride = cairo_image_surface_get_stride(norm);
+
+    /* Sample top/bottom/left/right 2px perimeter luminance to detect dark-mode UI */
+    double lsum = 0.0;
+    int lcnt = 0;
+    for (int y = 0; y < sh; y++) {
+        const uint32_t *row = (const uint32_t *)(ndata + (size_t)y * (size_t)nstride);
+        bool edge_y = (y < 2 || y >= sh - 2);
+        for (int x = 0; x < sw; x++) {
+            if (edge_y || x < 2 || x >= sw - 2) {
+                lsum += px_luma(row[x]);
+                lcnt++;
+            }
         }
-    } else if (sh < 650) {
-        work = surface_upscale_2x_crisp(surf);
-        scale = 2.0;
+    }
+    double border_luma = lcnt > 0 ? (lsum / lcnt) : 255.0;
+    double bg_luma = border_luma;
+
+    if (border_luma < 115.0) {
+        /* Invert dark UI screenshot so Tesseract LSTM always sees dark ink on light paper */
+        for (int y = 0; y < sh; y++) {
+            uint32_t *row = (uint32_t *)(ndata + (size_t)y * (size_t)nstride);
+            for (int x = 0; x < sw; x++) {
+                uint32_t px = row[x];
+                uint32_t r = 255u - ((px >> 16) & 0xFFu);
+                uint32_t g = 255u - ((px >> 8) & 0xFFu);
+                uint32_t b = 255u - (px & 0xFFu);
+                row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        cairo_surface_mark_dirty(norm);
+        bg_luma = 255.0 - border_luma;
     }
 
-    cairo_surface_t *base = work ? work : surf;
+    /* Estimate median ink-band height to normalize glyphs into Tesseract's ~30-48px sweet spot */
+    int runs_cap = sh / 4 + 4;
+    int *runs = malloc((size_t)runs_cap * sizeof(int));
+    int nruns = 0, cur_run = 0;
+    int max_ink_cols = (int)(sw * 0.92);
+    for (int y = 0; y < sh; y++) {
+        const uint32_t *row = (const uint32_t *)(ndata + (size_t)y * (size_t)nstride);
+        int ink = 0;
+        for (int x = 0; x < sw; x++) {
+            double diff = px_luma(row[x]) - bg_luma;
+            if (diff < 0.0) diff = -diff;
+            if (diff > 26.0) ink++;
+        }
+        bool is_ink = (ink >= 2 && ink < max_ink_cols);
+        if (is_ink) {
+            cur_run++;
+        } else if (cur_run > 0) {
+            if (cur_run >= 5 && cur_run <= 160 && nruns < runs_cap) runs[nruns++] = cur_run;
+            cur_run = 0;
+        }
+    }
+    if (cur_run >= 5 && cur_run <= 160 && nruns < runs_cap) runs[nruns++] = cur_run;
+
+    int med_h = (sh < 80) ? 16 : 32;
+    if (nruns > 0) {
+        qsort(runs, (size_t)nruns, sizeof(int), cmp_int);
+        med_h = runs[nruns / 2];
+    }
+    free(runs);
+
+    cairo_surface_t *work = NULL;
+    double scale = 1.0;
+    if (med_h < 22) {
+        work = surface_upscale_2x_crisp(norm);
+        scale = 2.0;
+    } else if (med_h < 28) {
+        scale = 1.5;
+        work = cairo_image_surface_create(CAIRO_FORMAT_RGB24,
+                                          (int)(sw * scale + 0.5), (int)(sh * scale + 0.5));
+        cairo_t *cr = cairo_create(work);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_surface(cr, norm, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+    } else if (med_h > 68) {
+        scale = 40.0 / (double)med_h;
+        int dw = (int)(sw * scale + 0.5), dh = (int)(sh * scale + 0.5);
+        if (dw < 16) dw = 16;
+        if (dh < 16) dh = 16;
+        work = cairo_image_surface_create(CAIRO_FORMAT_RGB24, dw, dh);
+        cairo_t *cr = cairo_create(work);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_surface(cr, norm, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+        cairo_paint(cr);
+        cairo_destroy(cr);
+    }
+
+    cairo_surface_t *base = work ? work : norm;
     int bw = cairo_image_surface_get_width(base);
     int bh = cairo_image_surface_get_height(base);
-    int pad = 24;
+    int pad = 32;
 
     cairo_surface_t *padded = cairo_image_surface_create(CAIRO_FORMAT_RGB24, bw + pad * 2, bh + pad * 2);
     cairo_t *cr = cairo_create(padded);
     cairo_surface_flush(base);
     const uint8_t *bd = cairo_image_surface_get_data(base);
     uint32_t bg = *(const uint32_t *)bd;
-    double r = ((bg >> 16) & 0xFF) / 255.0;
-    double g = ((bg >> 8) & 0xFF) / 255.0;
-    double b = (bg & 0xFF) / 255.0;
-    cairo_set_source_rgb(cr, r, g, b);
+    cairo_set_source_rgb(cr, ((bg >> 16) & 0xFF) / 255.0,
+                         ((bg >> 8) & 0xFF) / 255.0, (bg & 0xFF) / 255.0);
     cairo_paint(cr);
     cairo_set_source_surface(cr, base, pad, pad);
     cairo_paint(cr);
@@ -75,6 +155,7 @@ static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_s
     cairo_surface_flush(padded);
 
     if (work) cairo_surface_destroy(work);
+    cairo_surface_destroy(norm);
     if (out_scale) *out_scale = scale;
     if (out_pad) *out_pad = pad;
     return padded;

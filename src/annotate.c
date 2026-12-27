@@ -99,6 +99,105 @@ static double dist_point_seg(double px, double py, double x1, double y1, double 
     return hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
+static void measure_text_extents(const Annotation *a, double *out_w, double *out_h) {
+    double w = 48.0, h = 24.0;
+    if (a && a->text && *a->text) {
+        int fs = a->font_size > 0 ? a->font_size : 18;
+        cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+        cairo_t *tcr = cairo_create(tmp);
+        PangoLayout *layout = pango_cairo_create_layout(tcr);
+        char fdesc_str[64];
+        snprintf(fdesc_str, sizeof(fdesc_str), "Noto Sans CJK SC Bold %d", fs);
+        PangoFontDescription *fd = pango_font_description_from_string(fdesc_str);
+        pango_layout_set_font_description(layout, fd);
+        pango_layout_set_text(layout, a->text, -1);
+        int pw = 0, ph = 0;
+        pango_layout_get_pixel_size(layout, &pw, &ph);
+        w = fmax(24.0, (double)pw);
+        h = fmax(20.0, (double)ph);
+        pango_font_description_free(fd);
+        g_object_unref(layout);
+        cairo_destroy(tcr);
+        cairo_surface_destroy(tmp);
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+void annot_get_bounds(const Annotation *a, double *x1, double *y1, double *x2, double *y2) {
+    if (!a) {
+        if (x1) *x1 = 0;
+        if (y1) *y1 = 0;
+        if (x2) *x2 = 0;
+        if (y2) *y2 = 0;
+        return;
+    }
+    double th = a->thickness > 0.5 ? a->thickness : 3.0;
+    double bx1 = fmin(a->x1, a->x2), by1 = fmin(a->y1, a->y2);
+    double bx2 = fmax(a->x1, a->x2), by2 = fmax(a->y1, a->y2);
+
+    switch (a->type) {
+        case TOOL_TEXT: {
+            double tw = 0.0, th_px = 0.0;
+            measure_text_extents(a, &tw, &th_px);
+            bx1 = a->x1; by1 = a->y1;
+            bx2 = a->x1 + tw; by2 = a->y1 + th_px;
+            break;
+        }
+        case TOOL_PEN:
+        case TOOL_HIGHLIGHTER:
+            if (a->pt_count > 0 && a->pts) {
+                double pad = (a->type == TOOL_HIGHLIGHTER) ? (6.0 + th * 1.25) : (th * 0.5 + 2.0);
+                bx1 = bx2 = a->pts[0].x;
+                by1 = by2 = a->pts[0].y;
+                for (int i = 1; i < a->pt_count; i++) {
+                    if (a->pts[i].x < bx1) bx1 = a->pts[i].x;
+                    if (a->pts[i].x > bx2) bx2 = a->pts[i].x;
+                    if (a->pts[i].y < by1) by1 = a->pts[i].y;
+                    if (a->pts[i].y > by2) by2 = a->pts[i].y;
+                }
+                bx1 -= pad; by1 -= pad; bx2 += pad; by2 += pad;
+            }
+            break;
+        case TOOL_MOSAIC:
+        case TOOL_BLUR:
+            if (a->pt_count > 1 && a->pts) {
+                double half = (a->type == TOOL_BLUR) ? (10.0 + th * 3.0) : (8.0 + th * 2.5);
+                bx1 = bx2 = a->pts[0].x;
+                by1 = by2 = a->pts[0].y;
+                for (int i = 1; i < a->pt_count; i++) {
+                    if (a->pts[i].x < bx1) bx1 = a->pts[i].x;
+                    if (a->pts[i].x > bx2) bx2 = a->pts[i].x;
+                    if (a->pts[i].y < by1) by1 = a->pts[i].y;
+                    if (a->pts[i].y > by2) by2 = a->pts[i].y;
+                }
+                bx1 -= half; by1 -= half; bx2 += half; by2 += half;
+            }
+            break;
+        case TOOL_NUMBER: {
+            double rad = 11.0 + th * 1.2;
+            bx1 = a->x1 - rad; by1 = a->y1 - rad;
+            bx2 = a->x1 + rad; by2 = a->y1 + rad;
+            break;
+        }
+        case TOOL_MAGNIFIER: {
+            double rad = fmax(34.0, th * 10.0 + 28.0);
+            bx1 = fmin(a->target_x - 6.0, a->x2 - rad);
+            by1 = fmin(a->target_y - 6.0, a->y2 - rad);
+            bx2 = fmax(a->target_x + 6.0, a->x2 + rad);
+            by2 = fmax(a->target_y + 6.0, a->y2 + rad);
+            break;
+        }
+        default:
+            break;
+    }
+
+    if (x1) *x1 = bx1;
+    if (y1) *y1 = by1;
+    if (x2) *x2 = bx2;
+    if (y2) *y2 = by2;
+}
+
 static bool annot_hit(const Annotation *a, double x, double y, double radius) {
     double minx = fmin(a->x1, a->x2), maxx = fmax(a->x1, a->x2);
     double miny = fmin(a->y1, a->y2), maxy = fmax(a->y1, a->y2);
@@ -125,7 +224,7 @@ static bool annot_hit(const Annotation *a, double x, double y, double radius) {
                     dist_point_seg(x, y, maxx, maxy, minx, maxy) <= pad ||
                     dist_point_seg(x, y, minx, maxy, minx, miny) <= pad);
         case TOOL_MAGNIFIER: {
-            double rad = fmax(30.0, a->thickness * 10.0 + 26.0);
+            double rad = fmax(34.0, a->thickness * 10.0 + 28.0);
             return hypot(x - a->x2, y - a->y2) <= rad + pad ||
                    hypot(x - a->target_x, y - a->target_y) <= 18.0;
         }
@@ -142,10 +241,10 @@ static bool annot_hit(const Annotation *a, double x, double y, double radius) {
         case TOOL_NUMBER:
             return hypot(x - a->x1, y - a->y1) <= fmax(16.0, a->thickness * 3.0) + pad;
         case TOOL_TEXT: {
-            double tw = 160.0, th = (double)(a->font_size > 0 ? a->font_size : 18) * 1.8;
-            if (a->text) tw = fmax(40.0, (double)strlen(a->text) * (a->font_size * 0.6));
-            return (x >= a->x1 - pad && x <= a->x1 + tw + pad &&
-                    y >= a->y1 - pad && y <= a->y1 + th + pad);
+            double tx1, ty1, tx2, ty2;
+            annot_get_bounds(a, &tx1, &ty1, &tx2, &ty2);
+            return (x >= tx1 - pad && x <= tx2 + pad &&
+                    y >= ty1 - pad && y <= ty2 + pad);
         }
         default:
             return false;
@@ -157,6 +256,144 @@ int annot_hit_index(const AnnotList *list, double x, double y, double radius) {
         if (annot_hit(&list->items[i], x, y, radius)) return i;
     }
     return -1;
+}
+
+int annot_hit_handle(const Annotation *a, double x, double y, double radius) {
+    if (!a) return -1;
+    double r = fmax(8.0, radius);
+    switch (a->type) {
+        case TOOL_LINE:
+        case TOOL_ARROW:
+            if (hypot(x - a->x1, y - a->y1) <= r) return 0;
+            if (hypot(x - a->x2, y - a->y2) <= r) return 1;
+            return -1;
+        case TOOL_MAGNIFIER:
+            if (hypot(x - a->target_x, y - a->target_y) <= r + 2.0) return 0;
+            if (hypot(x - a->x2, y - a->y2) <= r + 4.0) return 1;
+            return -1;
+        case TOOL_MOSAIC:
+        case TOOL_BLUR:
+            if (a->pt_count > 1) return -1;
+            /* fallthrough */
+        case TOOL_RECT:
+        case TOOL_ELLIPSE:
+        case TOOL_SPOTLIGHT: {
+            double minx = fmin(a->x1, a->x2), maxx = fmax(a->x1, a->x2);
+            double miny = fmin(a->y1, a->y2), maxy = fmax(a->y1, a->y2);
+            if (hypot(x - minx, y - miny) <= r) return 0;
+            if (hypot(x - maxx, y - miny) <= r) return 1;
+            if (hypot(x - maxx, y - maxy) <= r) return 2;
+            if (hypot(x - minx, y - maxy) <= r) return 3;
+            return -1;
+        }
+        default:
+            return -1;
+    }
+}
+
+void annot_move_handle(Annotation *a, int handle, double x, double y) {
+    if (!a || handle < 0) return;
+    switch (a->type) {
+        case TOOL_LINE:
+        case TOOL_ARROW:
+            if (handle == 0) { a->x1 = x; a->y1 = y; }
+            else if (handle == 1) { a->x2 = x; a->y2 = y; }
+            break;
+        case TOOL_MAGNIFIER:
+            if (handle == 0) { a->target_x = x; a->target_y = y; }
+            else if (handle == 1) { a->x2 = x; a->y2 = y; }
+            break;
+        case TOOL_MOSAIC:
+        case TOOL_BLUR:
+            if (a->pt_count > 1) break;
+            /* fallthrough */
+        case TOOL_RECT:
+        case TOOL_ELLIPSE:
+        case TOOL_SPOTLIGHT: {
+            double minx = fmin(a->x1, a->x2), maxx = fmax(a->x1, a->x2);
+            double miny = fmin(a->y1, a->y2), maxy = fmax(a->y1, a->y2);
+            if (handle == 0) { a->x1 = x; a->y1 = y; a->x2 = maxx; a->y2 = maxy; }
+            else if (handle == 1) { a->x1 = minx; a->y1 = y; a->x2 = x; a->y2 = maxy; }
+            else if (handle == 2) { a->x1 = minx; a->y1 = miny; a->x2 = x; a->y2 = y; }
+            else if (handle == 3) { a->x1 = x; a->y1 = miny; a->x2 = maxx; a->y2 = y; }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void annot_render_selection(cairo_t *cr, const Annotation *a, double ox, double oy) {
+    if (!a) return;
+    cairo_save(cr);
+    double bx1, by1, bx2, by2;
+    annot_get_bounds(a, &bx1, &by1, &bx2, &by2);
+    double pad = 4.0;
+    double rx = bx1 - ox - pad, ry = by1 - oy - pad;
+    double rw = (bx2 - bx1) + pad * 2.0, rh = (by2 - by1) + pad * 2.0;
+
+    static const double dash[2] = {5.0, 3.5};
+    cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 0.92);
+    cairo_set_line_width(cr, 1.4);
+    cairo_set_dash(cr, dash, 2, 0.0);
+    cairo_rectangle(cr, rx, ry, rw, rh);
+    cairo_stroke(cr);
+    cairo_set_dash(cr, NULL, 0, 0.0);
+
+    Pt handles[4];
+    int nh = 0;
+    switch (a->type) {
+        case TOOL_LINE:
+        case TOOL_ARROW:
+            handles[0] = (Pt){a->x1 - ox, a->y1 - oy};
+            handles[1] = (Pt){a->x2 - ox, a->y2 - oy};
+            nh = 2;
+            break;
+        case TOOL_MAGNIFIER:
+            handles[0] = (Pt){a->target_x - ox, a->target_y - oy};
+            handles[1] = (Pt){a->x2 - ox, a->y2 - oy};
+            nh = 2;
+            break;
+        case TOOL_MOSAIC:
+        case TOOL_BLUR:
+            if (a->pt_count > 1) break;
+            /* fallthrough */
+        case TOOL_RECT:
+        case TOOL_ELLIPSE:
+        case TOOL_SPOTLIGHT: {
+            double minx = fmin(a->x1, a->x2) - ox, maxx = fmax(a->x1, a->x2) - ox;
+            double miny = fmin(a->y1, a->y2) - oy, maxy = fmax(a->y1, a->y2) - oy;
+            handles[0] = (Pt){minx, miny};
+            handles[1] = (Pt){maxx, miny};
+            handles[2] = (Pt){maxx, maxy};
+            handles[3] = (Pt){minx, maxy};
+            nh = 4;
+            break;
+        }
+        default:
+            break;
+    }
+
+    for (int i = 0; i < nh; i++) {
+        cairo_arc(cr, handles[i].x, handles[i].y, 4.5, 0, 2.0 * M_PI);
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.13, 0.65, 0.95, 1.0);
+        cairo_set_line_width(cr, 1.6);
+        cairo_stroke(cr);
+    }
+    cairo_restore(cr);
+}
+
+bool annot_delete_at(AnnotList *list, int idx) {
+    if (!list || idx < 0 || idx >= list->count) return false;
+    Annotation a = list->items[idx];
+    memmove(&list->items[idx], &list->items[idx + 1],
+            (size_t)(list->count - idx - 1) * sizeof(Annotation));
+    list->count--;
+    if (list->redo_count < MAX_ANNOTATIONS) list->redo_items[list->redo_count++] = a;
+    else annot_item_free(&a);
+    return true;
 }
 
 void annot_translate(Annotation *a, double dx, double dy) {
@@ -173,11 +410,7 @@ void annot_translate(Annotation *a, double dx, double dy) {
 bool annot_erase_at(AnnotList *list, double x, double y, double radius) {
     int idx = annot_hit_index(list, x, y, radius);
     if (idx < 0) return false;
-    annot_item_free(&list->items[idx]);
-    memmove(&list->items[idx], &list->items[idx + 1],
-            (size_t)(list->count - idx - 1) * sizeof(Annotation));
-    list->count--;
-    return true;
+    return annot_delete_at(list, idx);
 }
 
 static void render_mosaic_rect(cairo_t *cr, cairo_surface_t *base, int rx, int ry, int rw, int rh,
@@ -340,6 +573,44 @@ static void add_spotlight_shape(cairo_t *cr, const Annotation *a, double ox, dou
     }
 }
 
+static void add_round_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
+    double rr = fmin(r, fmin(w, h) * 0.5);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - rr, y + rr, rr, -M_PI * 0.5, 0);
+    cairo_arc(cr, x + w - rr, y + h - rr, rr, 0, M_PI * 0.5);
+    cairo_arc(cr, x + rr, y + h - rr, rr, M_PI * 0.5, M_PI);
+    cairo_arc(cr, x + rr, y + rr, rr, M_PI, M_PI * 1.5);
+    cairo_close_path(cr);
+}
+
+static void stroke_smooth_pts(cairo_t *cr, const Pt *pts, int n, double ox, double oy) {
+    if (n <= 0 || !pts) return;
+    double x0 = pts[0].x - ox, y0 = pts[0].y - oy;
+    cairo_move_to(cr, x0, y0);
+    if (n == 1) {
+        cairo_line_to(cr, x0 + 0.2, y0);
+    } else if (n == 2) {
+        cairo_line_to(cr, pts[1].x - ox, pts[1].y - oy);
+    } else {
+        double prev_x = x0, prev_y = y0;
+        for (int i = 1; i < n - 1; i++) {
+            double q1x = pts[i].x - ox, q1y = pts[i].y - oy;
+            double q2x = 0.5 * (pts[i].x + pts[i + 1].x) - ox;
+            double q2y = 0.5 * (pts[i].y + pts[i + 1].y) - oy;
+            /* Exact quadratic (prev, Q1, Q2) -> cubic Bézier */
+            double c1x = prev_x + (2.0 / 3.0) * (q1x - prev_x);
+            double c1y = prev_y + (2.0 / 3.0) * (q1y - prev_y);
+            double c2x = q2x + (2.0 / 3.0) * (q1x - q2x);
+            double c2y = q2y + (2.0 / 3.0) * (q1y - q2y);
+            cairo_curve_to(cr, c1x, c1y, c2x, c2y, q2x, q2y);
+            prev_x = q2x; prev_y = q2y;
+        }
+        double ex = pts[n - 1].x - ox, ey = pts[n - 1].y - oy;
+        cairo_line_to(cr, ex, ey);
+    }
+    cairo_stroke(cr);
+}
+
 void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation *a,
                        double ox, double oy) {
     cairo_save(cr);
@@ -352,14 +623,22 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             double rx = fmin(x1, x2), ry = fmin(y1, y2);
             double rw = fabs(x2 - x1), rh = fabs(y2 - y1);
             if (rw < 1.0 && rh < 1.0) break;
+            double cr_rad = (rw >= 12.0 && rh >= 12.0) ? 2.5 : 0.0;
+            /* Subtle drop shadow for contrast on light & dark UIs */
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+            cairo_set_line_width(cr, th + 1.0);
+            if (cr_rad > 0.0) add_round_rect(cr, rx + 1.0, ry + 1.5, rw, rh, cr_rad);
+            else cairo_rectangle(cr, rx + 1.0, ry + 1.5, rw, rh);
+            cairo_stroke(cr);
+
+            if (cr_rad > 0.0) add_round_rect(cr, rx, ry, rw, rh, cr_rad);
+            else cairo_rectangle(cr, rx, ry, rw, rh);
             if (a->filled) {
-                cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, 0.28);
-                cairo_rectangle(cr, rx, ry, rw, rh);
+                cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, 0.24);
                 cairo_fill_preserve(cr);
             }
             cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, a->color.a);
             cairo_set_line_width(cr, th);
-            cairo_rectangle(cr, rx, ry, rw, rh);
             cairo_stroke(cr);
             break;
         }
@@ -368,12 +647,21 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             double rx = fabs(x2 - x1) * 0.5, ry = fabs(y2 - y1) * 0.5;
             if (rx < 1.0 || ry < 1.0) break;
             cairo_save(cr);
+            cairo_translate(cr, cx + 1.0, cy + 1.5);
+            cairo_scale(cr, rx, ry);
+            cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI);
+            cairo_restore(cr);
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+            cairo_set_line_width(cr, th + 1.0);
+            cairo_stroke(cr);
+
+            cairo_save(cr);
             cairo_translate(cr, cx, cy);
             cairo_scale(cr, rx, ry);
             cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI);
             cairo_restore(cr);
             if (a->filled) {
-                cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, 0.28);
+                cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, 0.24);
                 cairo_fill_preserve(cr);
             }
             cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, a->color.a);
@@ -382,9 +670,14 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             break;
         }
         case TOOL_LINE:
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.22);
+            cairo_set_line_width(cr, th + 1.0);
+            cairo_move_to(cr, x1 + 1.0, y1 + 1.5);
+            cairo_line_to(cr, x2 + 1.0, y2 + 1.5);
+            cairo_stroke(cr);
             cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, a->color.a);
             cairo_set_line_width(cr, th);
-            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
             cairo_move_to(cr, x1, y1);
             cairo_line_to(cr, x2, y2);
             cairo_stroke(cr);
@@ -397,6 +690,18 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             double head_len = fmin(len * 0.65, 10.0 + th * 3.8);
             double head_w = 5.0 + th * 2.1, neck_w = 1.4 + th * 0.7, tail_w = 0.6 + th * 0.2;
             double bx = x2 - ux * head_len, by = y2 - uy * head_len;
+            /* Subtle drop shadow */
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.24);
+            cairo_move_to(cr, x1 + 1.0 + px * tail_w, y1 + 1.5 + py * tail_w);
+            cairo_line_to(cr, bx + 1.0 + px * neck_w, by + 1.5 + py * neck_w);
+            cairo_line_to(cr, bx + 1.0 + px * head_w, by + 1.5 + py * head_w);
+            cairo_line_to(cr, x2 + 1.0, y2 + 1.5);
+            cairo_line_to(cr, bx + 1.0 - px * head_w, by + 1.5 - py * head_w);
+            cairo_line_to(cr, bx + 1.0 - px * neck_w, by + 1.5 - py * neck_w);
+            cairo_line_to(cr, x1 + 1.0 - px * tail_w, y1 + 1.5 - py * tail_w);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+
             cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, a->color.a);
             cairo_move_to(cr, x1 + px * tail_w, y1 + py * tail_w);
             cairo_line_to(cr, bx + px * neck_w, by + py * neck_w);
@@ -415,21 +720,15 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             cairo_set_line_width(cr, th);
             cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
             cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-            cairo_move_to(cr, a->pts[0].x - ox, a->pts[0].y - oy);
-            if (a->pt_count == 1) cairo_line_to(cr, a->pts[0].x - ox + 0.1, a->pts[0].y - oy);
-            else for (int i = 1; i < a->pt_count; i++) cairo_line_to(cr, a->pts[i].x - ox, a->pts[i].y - oy);
-            cairo_stroke(cr);
+            stroke_smooth_pts(cr, a->pts, a->pt_count, ox, oy);
             break;
         case TOOL_HIGHLIGHTER:
             if (a->pt_count <= 0) break;
             cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, 0.35);
             cairo_set_line_width(cr, 12.0 + th * 2.5);
-            cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
             cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-            cairo_move_to(cr, a->pts[0].x - ox, a->pts[0].y - oy);
-            if (a->pt_count == 1) cairo_line_to(cr, a->pts[0].x - ox + 0.5, a->pts[0].y - oy);
-            else for (int i = 1; i < a->pt_count; i++) cairo_line_to(cr, a->pts[i].x - ox, a->pts[i].y - oy);
-            cairo_stroke(cr);
+            stroke_smooth_pts(cr, a->pts, a->pt_count, ox, oy);
             break;
         case TOOL_TEXT:
             if (!a->text || !*a->text) break;
@@ -441,8 +740,8 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
                 PangoFontDescription *fd = pango_font_description_from_string(fdesc_str);
                 pango_layout_set_font_description(layout, fd);
                 pango_layout_set_text(layout, a->text, -1);
-                cairo_move_to(cr, x1 + 1.0, y1 + 1.0);
-                cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+                cairo_move_to(cr, x1 + 1.0, y1 + 1.5);
+                cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
                 pango_cairo_show_layout(cr, layout);
                 cairo_move_to(cr, x1, y1);
                 cairo_set_source_rgba(cr, a->color.r, a->color.g, a->color.b, a->color.a);

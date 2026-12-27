@@ -13,7 +13,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "2.2.0"
+#define SHOLUNA_VERSION "3.0.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 24
 #define MAX_PINS 64
@@ -159,7 +159,13 @@ typedef struct {
 } HistoryItem;
 
 typedef struct {
-    Rect rects[MAX_WIN_RECTS];
+    Rect rect;
+    int z_group;   /* 0 = topmost visible top-level window, increasing downward */
+    bool is_child; /* true for child subwindow belonging to z_group */
+} WinRectEntry;
+
+typedef struct {
+    WinRectEntry items[MAX_WIN_RECTS];
     int count;
 } WinRectList;
 
@@ -209,6 +215,7 @@ void capture_list_window_rects(WinRectList *list);
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds);
 Display *capture_xdisplay(void);
 void snapshot_push_surface(cairo_surface_t *s);
+void snapshot_push_surface_async(cairo_surface_t *s);
 int snapshot_count(void);
 cairo_surface_t *snapshot_load(int idx);
 
@@ -254,6 +261,11 @@ bool annot_push(AnnotList *list, const Annotation *a);
 bool annot_undo(AnnotList *list);
 bool annot_redo(AnnotList *list);
 int annot_hit_index(const AnnotList *list, double x, double y, double radius);
+void annot_get_bounds(const Annotation *a, double *x1, double *y1, double *x2, double *y2);
+int annot_hit_handle(const Annotation *a, double x, double y, double radius);
+void annot_move_handle(Annotation *a, int handle, double x, double y);
+void annot_render_selection(cairo_t *cr, const Annotation *a, double ox, double oy);
+bool annot_delete_at(AnnotList *list, int idx);
 void annot_translate(Annotation *a, double dx, double dy);
 bool annot_erase_at(AnnotList *list, double x, double y, double radius);
 void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation *a,

@@ -1,5 +1,7 @@
 #include "sholuna.h"
 
+#include <limits.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -189,17 +191,41 @@ static bool rect_clip(Rect *r, Rect bounds) {
     return true;
 }
 
-static void winlist_push(WinRectList *list, Rect r, Rect bounds) {
+static void winlist_push(WinRectList *list, Rect r, Rect clip_bounds, int z_group, bool is_child) {
     if (list->count >= MAX_WIN_RECTS) return;
-    if (!rect_clip(&r, bounds)) return;
-    /* Deduplicate identical rects */
+    if (!rect_clip(&r, clip_bounds)) return;
+    /* Deduplicate identical rects within the same Z-group */
     for (int i = 0; i < list->count; i++) {
-        if (list->rects[i].x == r.x && list->rects[i].y == r.y &&
-            list->rects[i].w == r.w && list->rects[i].h == r.h) {
+        const WinRectEntry *e = &list->items[i];
+        if (e->z_group == z_group && e->is_child == is_child &&
+            e->rect.x == r.x && e->rect.y == r.y &&
+            e->rect.w == r.w && e->rect.h == r.h) {
             return;
         }
     }
-    list->rects[list->count++] = r;
+    list->items[list->count].rect = r;
+    list->items[list->count].z_group = z_group;
+    list->items[list->count].is_child = is_child;
+    list->count++;
+}
+
+static bool win_get_cardinal_prop(Display *dpy, Window w, Atom prop, unsigned long *out_val) {
+    Atom type;
+    int fmt;
+    unsigned long nitems = 0, after = 0;
+    unsigned char *data = NULL;
+    g_xerr_flag = 0;
+    if (XGetWindowProperty(dpy, w, prop, 0, 1, False, XA_CARDINAL,
+                           &type, &fmt, &nitems, &after, &data) != Success || !data) {
+        return false;
+    }
+    bool ok = false;
+    if (!g_xerr_flag && fmt == 32 && nitems >= 1) {
+        *out_val = *(unsigned long *)data;
+        ok = true;
+    }
+    XFree(data);
+    return ok;
 }
 
 static bool win_has_atom_prop(Display *dpy, Window w, Atom prop, Atom target) {
@@ -226,7 +252,8 @@ static bool win_has_atom_prop(Display *dpy, Window w, Atom prop, Atom target) {
     return found;
 }
 
-static void collect_child_rects(Display *dpy, Window w, int depth, Rect bounds, WinRectList *list) {
+static void collect_child_rects(Display *dpy, Window w, int depth, Rect parent_frame,
+                                Rect bounds, int z_group, WinRectList *list) {
     if (depth > 2 || list->count >= MAX_WIN_RECTS) return;
     Window root_ret, parent_ret, *children = NULL;
     unsigned int nchildren = 0;
@@ -235,6 +262,12 @@ static void collect_child_rects(Display *dpy, Window w, int depth, Rect bounds, 
         if (children) XFree(children);
         return;
     }
+    Rect clip_rect = parent_frame;
+    if (!rect_clip(&clip_rect, bounds)) {
+        if (children) XFree(children);
+        return;
+    }
+    int64_t parent_area = (int64_t)clip_rect.w * (int64_t)clip_rect.h;
     for (int i = (int)nchildren - 1; i >= 0 && list->count < MAX_WIN_RECTS; i--) {
         Window c = children[i];
         if (app_is_own_window(c)) continue;
@@ -248,9 +281,13 @@ static void collect_child_rects(Display *dpy, Window w, int depth, Rect bounds, 
         g_xerr_flag = 0;
         if (XTranslateCoordinates(dpy, c, root_ret, 0, 0, &rx, &ry, &dummy) && !g_xerr_flag) {
             Rect cr = {rx, ry, attr.width, attr.height};
-            winlist_push(list, cr, bounds);
+            if (!rect_clip(&cr, clip_rect)) continue;
+            int64_t carea = (int64_t)cr.w * (int64_t)cr.h;
+            if (parent_area > 0 && carea <= parent_area * 96 / 100) {
+                winlist_push(list, cr, clip_rect, z_group, true);
+            }
             if (depth < 2 && cr.w > 60 && cr.h > 60) {
-                collect_child_rects(dpy, c, depth + 1, bounds, list);
+                collect_child_rects(dpy, c, depth + 1, cr, bounds, z_group, list);
             }
         }
     }
@@ -272,13 +309,20 @@ void capture_list_window_rects(WinRectList *list) {
     Atom atom_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
     Atom atom_desktop = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
     Atom atom_extents = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
+    Atom atom_cur_desk = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+    Atom atom_win_desk = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
 
     XErrorHandler old_handler = XSetErrorHandler(safe_xerror_handler);
+
+    unsigned long cur_desk_val = 0;
+    long cur_desk = win_get_cardinal_prop(dpy, root, atom_cur_desk, &cur_desk_val)
+                        ? (long)cur_desk_val : -1;
 
     Atom type;
     int fmt;
     unsigned long nitems = 0, after = 0;
     unsigned char *data = NULL;
+    int next_group = 0;
     g_xerr_flag = 0;
     if (XGetWindowProperty(dpy, root, atom_stack, 0, 1024, False, XA_WINDOW,
                            &type, &fmt, &nitems, &after, &data) == Success && data && !g_xerr_flag) {
@@ -289,6 +333,14 @@ void capture_list_window_rects(WinRectList *list) {
             if (app_is_own_window(w)) continue;
             if (win_has_atom_prop(dpy, w, atom_state, atom_hidden)) continue;
             if (win_has_atom_prop(dpy, w, atom_type, atom_desktop)) continue;
+
+            if (cur_desk >= 0) {
+                unsigned long win_desk = 0;
+                if (win_get_cardinal_prop(dpy, w, atom_win_desk, &win_desk) &&
+                    win_desk != (unsigned long)cur_desk && win_desk != 0xFFFFFFFFUL) {
+                    continue;
+                }
+            }
 
             XWindowAttributes attr;
             g_xerr_flag = 0;
@@ -321,30 +373,49 @@ void capture_list_window_rects(WinRectList *list) {
                 attr.width + (int)el + (int)er,
                 attr.height + (int)et + (int)eb
             };
-            winlist_push(list, r, bounds);
-            collect_child_rects(dpy, w, 1, bounds, list);
+            if (!rect_clip(&r, bounds)) continue;
+            int z_group = next_group++;
+            winlist_push(list, r, bounds, z_group, false);
+            collect_child_rects(dpy, w, 1, r, bounds, z_group, list);
         }
         XFree(data);
     }
 
     /* Always include full screen as fallback */
-    winlist_push(list, bounds, bounds);
+    winlist_push(list, bounds, bounds, INT_MAX, false);
     XSetErrorHandler(old_handler);
 }
 
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds) {
+    /* Pass 1: find topmost visible top-level window (minimum z_group) containing (mx, my) */
+    int top_group = INT_MAX;
     Rect best = screen_bounds;
-    int64_t best_area = (int64_t)screen_bounds.w * (int64_t)screen_bounds.h;
-    bool found = false;
+    bool found_top = false;
     for (int i = 0; i < list->count; i++) {
-        const Rect *r = &list->rects[i];
+        const WinRectEntry *e = &list->items[i];
+        if (e->is_child) continue;
+        const Rect *r = &e->rect;
+        if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
+            if (!found_top || e->z_group < top_group) {
+                top_group = e->z_group;
+                best = *r;
+                found_top = true;
+            }
+        }
+    }
+    if (!found_top) return screen_bounds;
+
+    /* Pass 2: pick smallest child sub-rect belonging ONLY to that topmost window */
+    int64_t best_area = (int64_t)best.w * (int64_t)best.h;
+    for (int i = 0; i < list->count; i++) {
+        const WinRectEntry *e = &list->items[i];
+        if (!e->is_child || e->z_group != top_group) continue;
+        const Rect *r = &e->rect;
         if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
             int64_t area = (int64_t)r->w * (int64_t)r->h;
-            /* Prefer smallest containing rect among visible candidates */
-            if (!found || area < best_area) {
+            if (area > 0 && area < best_area) {
                 best = *r;
                 best_area = area;
-                found = true;
             }
         }
     }
@@ -352,6 +423,8 @@ Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen
 }
 
 /* ---- Snapshot History Ring (0 MB idle RAM, stored in $XDG_RUNTIME_DIR/sholuna-snaps/) ---- */
+static GMutex g_snap_mtx;
+
 static void snap_path_for_idx(int idx, char *buf, size_t sz) {
     char dir[PATH_MAX - 32];
     config_get_runtime_dir("sholuna-snaps", dir, sizeof(dir));
@@ -359,6 +432,7 @@ static void snap_path_for_idx(int idx, char *buf, size_t sz) {
 }
 
 int snapshot_count(void) {
+    g_mutex_lock(&g_snap_mtx);
     int cnt = 0;
     for (int i = 0; i < MAX_SNAPSHOTS; i++) {
         char p[PATH_MAX];
@@ -367,11 +441,13 @@ int snapshot_count(void) {
         if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) cnt++;
         else break;
     }
+    g_mutex_unlock(&g_snap_mtx);
     return cnt;
 }
 
 void snapshot_push_surface(cairo_surface_t *s) {
     if (!s) return;
+    g_mutex_lock(&g_snap_mtx);
     /* Shift older snapshots: 3->4, 2->3, 1->2, 0->1 */
     for (int i = MAX_SNAPSHOTS - 1; i > 0; i--) {
         char oldp[PATH_MAX], newp[PATH_MAX];
@@ -383,13 +459,32 @@ void snapshot_push_surface(cairo_surface_t *s) {
     char p0[PATH_MAX];
     snap_path_for_idx(0, p0, sizeof(p0));
     png_save_surface(s, p0, 1, 96);
+    g_mutex_unlock(&g_snap_mtx);
+}
+
+static gpointer snap_thread_fn(gpointer d) {
+    cairo_surface_t *copy = (cairo_surface_t *)d;
+    snapshot_push_surface(copy);
+    cairo_surface_destroy(copy);
+    malloc_trim(0);
+    return NULL;
+}
+
+void snapshot_push_surface_async(cairo_surface_t *s) {
+    if (!s) return;
+    cairo_surface_t *copy = surface_clone_rgb24(s);
+    if (!copy) return;
+    GThread *th = g_thread_new("snap-save", snap_thread_fn, copy);
+    g_thread_unref(th);
 }
 
 cairo_surface_t *snapshot_load(int idx) {
     if (idx < 0 || idx >= MAX_SNAPSHOTS) return NULL;
+    g_mutex_lock(&g_snap_mtx);
     char p[PATH_MAX];
     snap_path_for_idx(idx, p, sizeof(p));
     cairo_surface_t *raw = png_load_file(p);
+    g_mutex_unlock(&g_snap_mtx);
     if (!raw) return NULL;
     cairo_surface_t *rgb = surface_clone_rgb24(raw);
     cairo_surface_destroy(raw);
