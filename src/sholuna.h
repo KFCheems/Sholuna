@@ -14,7 +14,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "5.0.0"
+#define SHOLUNA_VERSION "5.1.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 64
 #define MAX_PINS 64
@@ -268,6 +268,8 @@ extern PixApp g_app;
 
 /* theme.c */
 void theme_init(void);
+void theme_apply_dark_window(GtkWidget *win);
+void theme_apply_dark_menu(GtkWidget *menu);
 void float_ball_set_visible(bool show);
 void float_ball_toggle(void);
 bool float_ball_is_visible(void);

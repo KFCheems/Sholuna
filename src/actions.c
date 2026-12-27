@@ -174,7 +174,7 @@ void actions_show_editor(GtkWindow *parent) {
         "Sholuna 自定义动作编辑器", parent, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存动作", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 620, 380);
-    gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
+    theme_apply_dark_window(dlg);
 
     GtkWidget *ca = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);

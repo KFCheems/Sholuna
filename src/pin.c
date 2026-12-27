@@ -20,6 +20,13 @@ typedef struct PinWin {
     GtkWidget *win;
     GtkWidget *area;
     GtkWidget *edit_bar;
+    GtkWidget *edit_tool_btns[19];
+    int edit_tool_ids[19];
+    int edit_tool_count;
+    GtkWidget *edit_color_btns[6];
+    GtkWidget *edit_thick_btns[3];
+    GtkWidget *edit_dash_btn;
+    GtkWidget *edit_fill_btn;
     cairo_surface_t *surf;
     cairo_surface_t *disp_surf; /* Cached filtered RGB24 surface (grayscale/invert/brightness) */
     char saved_path[PATH_MAX];
@@ -360,6 +367,12 @@ static void pin_destroy_edit_bar(PinWin *p) {
     if (bw) app_unregister_own_window(GDK_WINDOW_XID(bw));
     gtk_widget_destroy(p->edit_bar);
     p->edit_bar = NULL;
+    memset(p->edit_tool_btns, 0, sizeof(p->edit_tool_btns));
+    memset(p->edit_color_btns, 0, sizeof(p->edit_color_btns));
+    memset(p->edit_thick_btns, 0, sizeof(p->edit_thick_btns));
+    p->edit_tool_count = 0;
+    p->edit_dash_btn = NULL;
+    p->edit_fill_btn = NULL;
 }
 
 static void pin_destroy_find_bar(PinWin *p) {
@@ -738,14 +751,60 @@ static const Color PIN_PALETTE[6] = {
 
 static void pin_reposition_edit_bar(PinWin *p) {
     if (!p->edit_bar || !p->win) return;
-    int wx = 0, wy = 0, wh = 0;
+    int wx = 0, wy = 0, wh = 0, bw = 0, bh = 74;
     gtk_window_get_position(GTK_WINDOW(p->win), &wx, &wy);
     gtk_window_get_size(GTK_WINDOW(p->win), NULL, &wh);
-    int bh = 74;
-    gtk_window_get_size(GTK_WINDOW(p->edit_bar), NULL, &bh);
-    int by = (wy >= bh + 12) ? (wy - bh - 6) : (wy + wh + 6);
-    if (wx < 4) wx = 4;
-    gtk_window_move(GTK_WINDOW(p->edit_bar), wx, by);
+    gtk_window_get_size(GTK_WINDOW(p->edit_bar), &bw, &bh);
+    int sw = 1920, sh = 1080;
+    GdkDisplay *gd = gtk_widget_get_display(p->win);
+    GdkWindow *pw = gtk_widget_get_window(p->win);
+    if (gd && pw) {
+        GdkMonitor *mon = gdk_display_get_monitor_at_window(gd, pw);
+        if (mon) { GdkRectangle geo; gdk_monitor_get_geometry(mon, &geo); sw = geo.x + geo.width; sh = geo.y + geo.height; }
+    }
+    int by = (wy + wh + 8 + bh <= sh - 6) ? (wy + wh + 8) : (wy >= bh + 12 ? wy - bh - 8 : 6);
+    int bx = wx;
+    if (bx + bw > sw - 6) bx = sw - bw - 6;
+    if (bx < 6) bx = 6;
+    gtk_window_move(GTK_WINDOW(p->edit_bar), bx, by);
+}
+
+static void pin_sync_edit_bar_state(PinWin *p) {
+    if (!p->edit_bar) return;
+    for (int i = 0; i < p->edit_tool_count; i++) {
+        if (!p->edit_tool_btns[i]) continue;
+        GtkStyleContext *sc = gtk_widget_get_style_context(p->edit_tool_btns[i]);
+        if (p->edit_tool_ids[i] >= 0 && p->edit_tool_ids[i] == (int)p->edit_tool)
+            gtk_style_context_add_class(sc, "sholuna-active");
+        else
+            gtk_style_context_remove_class(sc, "sholuna-active");
+    }
+    for (int i = 0; i < 6; i++) {
+        if (!p->edit_color_btns[i]) continue;
+        GtkStyleContext *sc = gtk_widget_get_style_context(p->edit_color_btns[i]);
+        bool match = (fabs(p->edit_color.r - PIN_PALETTE[i].r) < 0.02 &&
+                      fabs(p->edit_color.g - PIN_PALETTE[i].g) < 0.02 &&
+                      fabs(p->edit_color.b - PIN_PALETTE[i].b) < 0.02);
+        if (match) gtk_style_context_add_class(sc, "sholuna-active");
+        else gtk_style_context_remove_class(sc, "sholuna-active");
+    }
+    static const int THS[3] = {2, 4, 7};
+    for (int i = 0; i < 3; i++) {
+        if (!p->edit_thick_btns[i]) continue;
+        GtkStyleContext *sc = gtk_widget_get_style_context(p->edit_thick_btns[i]);
+        if (fabs(p->edit_thickness - THS[i]) < 0.8) gtk_style_context_add_class(sc, "sholuna-active");
+        else gtk_style_context_remove_class(sc, "sholuna-active");
+    }
+    if (p->edit_dash_btn) {
+        GtkStyleContext *sc = gtk_widget_get_style_context(p->edit_dash_btn);
+        if (p->edit_flags & ANNOT_STYLE_DASHED) gtk_style_context_add_class(sc, "sholuna-active");
+        else gtk_style_context_remove_class(sc, "sholuna-active");
+    }
+    if (p->edit_fill_btn) {
+        GtkStyleContext *sc = gtk_widget_get_style_context(p->edit_fill_btn);
+        if (p->edit_filled) gtk_style_context_add_class(sc, "sholuna-active");
+        else gtk_style_context_remove_class(sc, "sholuna-active");
+    }
 }
 
 static void pin_edit_tool_cb(GtkWidget *btn, gpointer data) {
@@ -753,7 +812,7 @@ static void pin_edit_tool_cb(GtkWidget *btn, gpointer data) {
     int t = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "tool"));
     if (t == -1) annot_undo(&p->annots);
     else if (t == -2) annot_redo(&p->annots);
-    else if (t == -3) { p->edit_mode = false; p->polyline_active = false; p->sel_annot_idx = -1; pin_destroy_edit_bar(p); }
+    else if (t == -3) { p->edit_mode = false; p->polyline_active = false; p->sel_annot_idx = -1; pin_destroy_edit_bar(p); gtk_widget_queue_draw(p->area); return; }
     else if (t == -4) {
         p->edit_flags ^= ANNOT_STYLE_DASHED;
         if (p->sel_annot_idx >= 0 && p->sel_annot_idx < p->annots.count) p->annots.items[p->sel_annot_idx].style_flags ^= ANNOT_STYLE_DASHED;
@@ -765,6 +824,7 @@ static void pin_edit_tool_cb(GtkWidget *btn, gpointer data) {
         p->polyline_active = false;
         p->sel_annot_idx = -1;
     }
+    pin_sync_edit_bar_state(p);
     gtk_widget_queue_draw(p->area);
 }
 
@@ -776,6 +836,7 @@ static void pin_edit_color_cb(GtkWidget *btn, gpointer data) {
         if (p->sel_annot_idx >= 0 && p->sel_annot_idx < p->annots.count)
             p->annots.items[p->sel_annot_idx].color = p->edit_color;
     }
+    pin_sync_edit_bar_state(p);
     gtk_widget_queue_draw(p->area);
 }
 
@@ -787,6 +848,7 @@ static void pin_edit_thick_cb(GtkWidget *btn, gpointer data) {
         if (p->sel_annot_idx >= 0 && p->sel_annot_idx < p->annots.count)
             p->annots.items[p->sel_annot_idx].thickness = p->edit_thickness;
     }
+    pin_sync_edit_bar_state(p);
     gtk_widget_queue_draw(p->area);
 }
 
@@ -811,22 +873,45 @@ static void pin_toggle_edit_mode(PinWin *p) {
     gtk_window_set_skip_pager_hint(GTK_WINDOW(bar), TRUE);
     gtk_window_set_accept_focus(GTK_WINDOW(bar), FALSE);
     gtk_style_context_add_class(gtk_widget_get_style_context(bar), "sholuna-hud");
-    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-    gtk_container_set_border_width(GTK_CONTAINER(vbox), 5);
+    GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), 6);
 
-    GtkWidget *row1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-    const struct { const char *lbl; int id; } defs[] = {
-        {"选", TOOL_SELECT}, {"框", TOOL_RECT}, {"圆", TOOL_ELLIPSE}, {"线", TOOL_LINE},
-        {"折", TOOL_POLYLINE}, {"→", TOOL_ARROW}, {"曲→", TOOL_CURVE_ARROW}, {"笔", TOOL_PEN},
-        {"荧", TOOL_HIGHLIGHTER}, {"码", TOOL_MOSAIC}, {"糊", TOOL_BLUR}, {"T", TOOL_TEXT},
-        {"①", TOOL_NUMBER}, {"聚", TOOL_SPOTLIGHT}, {"镜", TOOL_MAGNIFIER}, {"擦", TOOL_ERASER},
-        {"撤销", -1}, {"重做", -2}, {"完成", -3}
+    GtkWidget *row1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+    const struct { const char *lbl; const char *tip; int id; } defs[] = {
+        {"选", "选择/移动标注", TOOL_SELECT},
+        {"框", "矩形 (Shift+1)", TOOL_RECT},
+        {"圆", "椭圆 (再按 Shift+1)", TOOL_ELLIPSE},
+        {"线", "直线 (Shift+2)", TOOL_LINE},
+        {"折", "折线 (双击结束)", TOOL_POLYLINE},
+        {"→", "箭头 (Shift+3)", TOOL_ARROW},
+        {"曲→", "曲线箭头 (可拖控制点)", TOOL_CURVE_ARROW},
+        {"笔", "画笔 (Shift+5)", TOOL_PEN},
+        {"荧", "荧光笔 (Shift+6)", TOOL_HIGHLIGHTER},
+        {"码", "马赛克 (Shift+7)", TOOL_MOSAIC},
+        {"糊", "模糊 (再按 Shift+7)", TOOL_BLUR},
+        {"T", "文字 (Shift+8)", TOOL_TEXT},
+        {"①", "序号 (Shift+4)", TOOL_NUMBER},
+        {"聚", "聚光灯 (Shift+0)", TOOL_SPOTLIGHT},
+        {"镜", "放大镜 (Shift+=)", TOOL_MAGNIFIER},
+        {"擦", "局部橡皮擦 (Shift+9)", TOOL_ERASER},
+        {"撤销", "撤销 (Ctrl+Z)", -1},
+        {"重做", "重做 (Ctrl+Y)", -2},
+        {"完成", "完成并退出标注 (Space / E)", -3}
     };
+    p->edit_tool_count = 0;
     for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        if (i == 16) gtk_box_pack_start(GTK_BOX(row1), gtk_separator_new(GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 3);
         GtkWidget *b = gtk_button_new_with_label(defs[i].lbl);
+        gtk_widget_set_tooltip_text(b, defs[i].tip);
+        if (defs[i].id == -3) gtk_style_context_add_class(gtk_widget_get_style_context(b), "sholuna-accent");
         g_object_set_data(G_OBJECT(b), "tool", GINT_TO_POINTER(defs[i].id));
         g_signal_connect(b, "clicked", G_CALLBACK(pin_edit_tool_cb), p);
         gtk_box_pack_start(GTK_BOX(row1), b, FALSE, FALSE, 0);
+        if (p->edit_tool_count < 19) {
+            p->edit_tool_btns[p->edit_tool_count] = b;
+            p->edit_tool_ids[p->edit_tool_count] = defs[i].id;
+            p->edit_tool_count++;
+        }
     }
 
     GtkWidget *row2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -834,12 +919,13 @@ static void pin_toggle_edit_mode(PinWin *p) {
     static const char *const CHEX[6] = {"#ED3D3D", "#FA8F24", "#FACC1A", "#2EC759", "#21A6F2", "#FFFFFF"};
     for (int i = 0; i < 6; i++) {
         GtkWidget *cb = gtk_button_new_with_label(CNAMES[i]);
-        char css[320];
+        char css[512];
         snprintf(css, sizeof(css),
-                 "button { background-image: none; background-color: #242A38; color: #F0F4FA;"
+                 "button { background-image: none; background-color: #242A38; color: #F1F5F9;"
                  " border: 1px solid rgba(255,255,255,0.14); border-bottom: 3px solid %s;"
-                 " padding: 2px 8px; min-height: 22px; }"
-                 " button label { color: #F0F4FA; }", CHEX[i]);
+                 " padding: 2px 9px; min-height: 22px; }"
+                 " button.sholuna-active { background-color: rgba(29,155,240,0.32); border-color: #33ACFA; border-bottom: 3px solid %s; }"
+                 " button label { color: #F1F5F9; }", CHEX[i], CHEX[i]);
         GtkCssProvider *pr = gtk_css_provider_new();
         gtk_css_provider_load_from_data(pr, css, -1, NULL);
         gtk_style_context_add_provider(gtk_widget_get_style_context(cb),
@@ -848,6 +934,7 @@ static void pin_toggle_edit_mode(PinWin *p) {
         g_object_set_data(G_OBJECT(cb), "cidx", GINT_TO_POINTER(i));
         g_signal_connect(cb, "clicked", G_CALLBACK(pin_edit_color_cb), p);
         gtk_box_pack_start(GTK_BOX(row2), cb, FALSE, FALSE, 0);
+        p->edit_color_btns[i] = cb;
     }
     gtk_box_pack_start(GTK_BOX(row2), gtk_separator_new(GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 4);
     static const struct { const char *lbl; int th; } ths[3] = {{"细", 2}, {"中", 4}, {"粗", 7}};
@@ -856,20 +943,24 @@ static void pin_toggle_edit_mode(PinWin *p) {
         g_object_set_data(G_OBJECT(tb), "thick", GINT_TO_POINTER(ths[i].th));
         g_signal_connect(tb, "clicked", G_CALLBACK(pin_edit_thick_cb), p);
         gtk_box_pack_start(GTK_BOX(row2), tb, FALSE, FALSE, 0);
+        p->edit_thick_btns[i] = tb;
     }
     GtkWidget *bd = gtk_button_new_with_label("虚线");
     g_object_set_data(G_OBJECT(bd), "tool", GINT_TO_POINTER(-4));
     g_signal_connect(bd, "clicked", G_CALLBACK(pin_edit_tool_cb), p);
     gtk_box_pack_start(GTK_BOX(row2), bd, FALSE, FALSE, 2);
+    p->edit_dash_btn = bd;
     GtkWidget *bf = gtk_button_new_with_label("填充");
     g_object_set_data(G_OBJECT(bf), "tool", GINT_TO_POINTER(-5));
     g_signal_connect(bf, "clicked", G_CALLBACK(pin_edit_tool_cb), p);
     gtk_box_pack_start(GTK_BOX(row2), bf, FALSE, FALSE, 0);
+    p->edit_fill_btn = bf;
 
     gtk_box_pack_start(GTK_BOX(vbox), row1, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), row2, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(bar), vbox);
     p->edit_bar = bar;
+    pin_sync_edit_bar_state(p);
     gtk_widget_show_all(bar);
     GdkWindow *bw = gtk_widget_get_window(bar);
     if (bw) app_register_own_window(GDK_WINDOW_XID(bw));
@@ -1127,6 +1218,11 @@ static void menu_table_cb(GtkMenuItem *m, gpointer d) {
     cairo_surface_t *out = pin_build_rendered_surface(p);
     if (out) { ai_table_run_on_surface(out); cairo_surface_destroy(out); }
 }
+static void menu_ai_ask_cb(GtkMenuItem *m, gpointer d) {
+    (void)m; PinWin *p = (PinWin *)d;
+    cairo_surface_t *out = pin_build_rendered_surface(p);
+    if (out) { ai_ask_run_on_surface(out); cairo_surface_destroy(out); }
+}
 static void menu_crop_cb(GtkMenuItem *m, gpointer d) {
     (void)m; PinWin *p = (PinWin *)d;
     p->cropping = !p->cropping; p->crop_dragging = false; p->crop_rect = (Rect){0};
@@ -1147,6 +1243,9 @@ static void menu_new_group_cb(GtkMenuItem *m, gpointer d) {
     (void)m; PinWin *p = (PinWin *)d;
     GtkWidget *dlg = gtk_dialog_new_with_buttons("新建贴图分组", GTK_WINDOW(p->win), GTK_DIALOG_MODAL,
                                                  "取消", GTK_RESPONSE_CANCEL, "确定", GTK_RESPONSE_ACCEPT, NULL);
+    theme_apply_dark_window(dlg);
+    GtkWidget *okb = gtk_dialog_get_widget_for_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    if (okb) gtk_style_context_add_class(gtk_widget_get_style_context(okb), "sholuna-accent");
     GtkWidget *ent = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(ent), "例如：参考图 / 代码");
     gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dlg))), ent, FALSE, FALSE, 8);
@@ -1176,6 +1275,9 @@ static void pin_prompt_text_annot(PinWin *p, double ix, double iy) {
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
         "添加贴图文字", GTK_WINDOW(p->win), GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "确定", GTK_RESPONSE_ACCEPT, NULL);
+    theme_apply_dark_window(dlg);
+    GtkWidget *okb = gtk_dialog_get_widget_for_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    if (okb) gtk_style_context_add_class(gtk_widget_get_style_context(okb), "sholuna-accent");
     gtk_window_set_default_size(GTK_WINDOW(dlg), 320, 120);
     GtkWidget *ent = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(ent), "输入标注文字...");
@@ -1200,8 +1302,25 @@ static void pin_prompt_text_annot(PinWin *p, double ix, double iy) {
 static void menu_diff_cb(GtkMenuItem *m, gpointer d) { (void)m; (void)d; pin_diff_top_two(); }
 static void menu_find_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_show_find_bar(d); }
 
+typedef struct { const char *lbl; GCallback cb; } PinMenuItemDef;
+static GtkWidget *make_dark_submenu(GtkWidget *parent, const char *title, const PinMenuItemDef *defs, size_t n, PinWin *p) {
+    GtkWidget *root = gtk_menu_item_new_with_label(title);
+    GtkWidget *sub = gtk_menu_new();
+    theme_apply_dark_menu(sub);
+    for (size_t i = 0; i < n; i++) {
+        if (!defs[i].lbl) { gtk_menu_shell_append(GTK_MENU_SHELL(sub), gtk_separator_menu_item_new()); continue; }
+        GtkWidget *mi = gtk_menu_item_new_with_label(defs[i].lbl);
+        g_signal_connect(mi, "activate", defs[i].cb, p);
+        gtk_menu_shell_append(GTK_MENU_SHELL(sub), mi);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(root), sub);
+    gtk_menu_shell_append(GTK_MENU_SHELL(parent), root);
+    return sub;
+}
+
 static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
     GtkWidget *menu = gtk_menu_new();
+    theme_apply_dark_menu(menu);
     if (p->sel_start_idx >= 0 && p->sel_end_idx >= 0) {
         GtkWidget *ms = gtk_menu_item_new_with_label("复制选中文字 (Ctrl+C)");
         g_signal_connect(ms, "activate", G_CALLBACK(menu_copy_sel_cb), p);
@@ -1220,49 +1339,61 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), ma);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     }
-    const struct { const char *lbl; GCallback cb; } items[] = {
-        {"复制 (Ctrl+C)",                 G_CALLBACK(menu_copy_cb)},
-        {"保存多格式... (Ctrl+S)",        G_CALLBACK(menu_save_cb)},
+    const PinMenuItemDef top_items[] = {
+        {"复制 (Ctrl+C)",           G_CALLBACK(menu_copy_cb)},
+        {"保存多格式... (Ctrl+S)",  G_CALLBACK(menu_save_cb)},
         {NULL, NULL},
-        {"原地标注 (Space / E)",          G_CALLBACK(menu_edit_cb)},
-        {"裁剪贴图 (K)",                  G_CALLBACK(menu_crop_cb)},
-        {"OCR 提取全部文字 (Shift+C / O)", G_CALLBACK(menu_ocr_cb)},
-        {"贴图内搜索文字 (Ctrl+F)",       G_CALLBACK(menu_find_cb)},
-        {"公式识别 LaTeX (∑)",            G_CALLBACK(menu_formula_cb)},
-        {"表格识别 Excel/MD (⊞)",         G_CALLBACK(menu_table_cb)},
-        {"AI 翻译此贴图 (Ctrl+Q)",        G_CALLBACK(menu_tr_cb)},
-        {"识别二维码/条形码 (Q)",         G_CALLBACK(menu_qr_cb)},
-        {NULL, NULL},
-        {"圆角阴影开关 (Y)",              G_CALLBACK(menu_shadow_cb)},
-        {"旋转 90° (1/2)",                G_CALLBACK(menu_rot_cb)},
-        {"水平翻转 (3)",                  G_CALLBACK(menu_fliph_cb)},
-        {"垂直翻转 (4)",                  G_CALLBACK(menu_flipv_cb)},
-        {"重置原图 (0)",                  G_CALLBACK(menu_reset_cb)},
-        {"鼠标穿透开关 (X)",              G_CALLBACK(menu_click_cb)},
-        {NULL, NULL},
-        {"横向合并全部可见贴图",          G_CALLBACK(menu_merge_h_cb)},
-        {"纵向合并全部可见贴图",          G_CALLBACK(menu_merge_v_cb)},
-        {"双贴图视觉对比 (Diff)",         G_CALLBACK(menu_diff_cb)},
-        {"全部转为缩略图",                G_CALLBACK(menu_all_thumb_cb)},
-        {"展开全部缩略图",                G_CALLBACK(menu_all_expand_cb)},
-        {"新建白板贴图",                  G_CALLBACK(menu_whiteboard_cb)},
-        {NULL, NULL},
-        {"隐藏其他贴图 (V)",              G_CALLBACK(menu_hide_others_cb)},
-        {"显示全部贴图",                  G_CALLBACK(menu_show_all_cb)},
-        {"还原上次关闭贴图",              G_CALLBACK(menu_restore_cb)},
-        {NULL, NULL},
-        {"关闭贴图 (Esc / Ctrl+W)",       G_CALLBACK(menu_close_cb)},
-        {"关闭全部贴图",                  G_CALLBACK(menu_close_all_cb)},
+        {"原地标注 (Space / E)",    G_CALLBACK(menu_edit_cb)},
+        {"裁剪贴图 (K)",            G_CALLBACK(menu_crop_cb)},
+        {"贴图内搜索文字 (Ctrl+F)", G_CALLBACK(menu_find_cb)},
     };
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
-        if (!items[i].lbl) { gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new()); continue; }
-        GtkWidget *mi = gtk_menu_item_new_with_label(items[i].lbl);
-        g_signal_connect(mi, "activate", items[i].cb, p);
+    for (size_t i = 0; i < sizeof(top_items) / sizeof(top_items[0]); i++) {
+        if (!top_items[i].lbl) { gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new()); continue; }
+        GtkWidget *mi = gtk_menu_item_new_with_label(top_items[i].lbl);
+        g_signal_connect(mi, "activate", top_items[i].cb, p);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
     }
 
+    const PinMenuItemDef ai_items[] = {
+        {"OCR 提取全部文字 (Shift+C)", G_CALLBACK(menu_ocr_cb)},
+        {"AI 视觉副驾",                G_CALLBACK(menu_ai_ask_cb)},
+        {"AI 翻译此贴图 (Ctrl+Q)",     G_CALLBACK(menu_tr_cb)},
+        {NULL, NULL},
+        {"公式识别 LaTeX (∑)",         G_CALLBACK(menu_formula_cb)},
+        {"表格识别 Excel/MD (⊞)",      G_CALLBACK(menu_table_cb)},
+        {"识别二维码/条形码 (Q)",      G_CALLBACK(menu_qr_cb)},
+    };
+    make_dark_submenu(menu, "识别与 AI", ai_items, sizeof(ai_items) / sizeof(ai_items[0]), p);
+
+    const PinMenuItemDef tf_items[] = {
+        {"圆角阴影开关 (Y)",  G_CALLBACK(menu_shadow_cb)},
+        {"旋转 90° (1/2)",    G_CALLBACK(menu_rot_cb)},
+        {"水平翻转 (3)",      G_CALLBACK(menu_fliph_cb)},
+        {"垂直翻转 (4)",      G_CALLBACK(menu_flipv_cb)},
+        {"重置原图 (0)",      G_CALLBACK(menu_reset_cb)},
+        {NULL, NULL},
+        {"鼠标穿透开关 (X)",  G_CALLBACK(menu_click_cb)},
+    };
+    make_dark_submenu(menu, "图像变换与外观", tf_items, sizeof(tf_items) / sizeof(tf_items[0]), p);
+
+    const PinMenuItemDef ws_items[] = {
+        {"双贴图视觉对比 (Diff)", G_CALLBACK(menu_diff_cb)},
+        {"横向合并全部可见贴图",  G_CALLBACK(menu_merge_h_cb)},
+        {"纵向合并全部可见贴图",  G_CALLBACK(menu_merge_v_cb)},
+        {NULL, NULL},
+        {"全部转为缩略图",        G_CALLBACK(menu_all_thumb_cb)},
+        {"展开全部缩略图",        G_CALLBACK(menu_all_expand_cb)},
+        {"新建白板贴图",          G_CALLBACK(menu_whiteboard_cb)},
+        {NULL, NULL},
+        {"隐藏其他贴图 (V)",      G_CALLBACK(menu_hide_others_cb)},
+        {"显示全部贴图",          G_CALLBACK(menu_show_all_cb)},
+        {"还原上次关闭贴图",      G_CALLBACK(menu_restore_cb)},
+    };
+    make_dark_submenu(menu, "多贴图与工作区", ws_items, sizeof(ws_items) / sizeof(ws_items[0]), p);
+
     GtkWidget *g_root = gtk_menu_item_new_with_label("分组");
     GtkWidget *g_sub = gtk_menu_new();
+    theme_apply_dark_menu(g_sub);
     const char *preset_g[3] = { "默认", "参考", "待办" };
     for (int i = 0; i < 3; i++) {
         char glbl[64];
@@ -1276,11 +1407,12 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
     g_signal_connect(g_new, "activate", G_CALLBACK(menu_new_group_cb), p);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_sub), g_new);
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(g_root), g_sub);
-    gtk_menu_shell_insert(GTK_MENU_SHELL(menu), g_root, 2);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), g_root);
 
     if (actions_count() > 0) {
         GtkWidget *a_root = gtk_menu_item_new_with_label("自定义动作");
         GtkWidget *a_sub = gtk_menu_new();
+        theme_apply_dark_menu(a_sub);
         for (int i = 0; i < actions_count(); i++) {
             GtkWidget *ai = gtk_menu_item_new_with_label(actions_get(i)->name);
             g_object_set_data(G_OBJECT(ai), "aidx", GINT_TO_POINTER(i));
@@ -1288,8 +1420,16 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
             gtk_menu_shell_append(GTK_MENU_SHELL(a_sub), ai);
         }
         gtk_menu_item_set_submenu(GTK_MENU_ITEM(a_root), a_sub);
-        gtk_menu_shell_insert(GTK_MENU_SHELL(menu), a_root, 3);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), a_root);
     }
+
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    GtkWidget *mc = gtk_menu_item_new_with_label("关闭贴图 (Esc / Ctrl+W)");
+    g_signal_connect(mc, "activate", G_CALLBACK(menu_close_cb), p);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mc);
+    GtkWidget *mca = gtk_menu_item_new_with_label("关闭全部贴图");
+    g_signal_connect(mca, "activate", G_CALLBACK(menu_close_all_cb), p);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), mca);
 
     gtk_widget_show_all(menu);
     gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)ev);
@@ -1679,6 +1819,7 @@ static gboolean on_pin_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     if (st != TOOL_NONE) {
         if (!p->edit_mode) pin_toggle_edit_mode(p);
         p->edit_tool = st;
+        pin_sync_edit_bar_state(p);
         gtk_widget_queue_draw(p->area);
         return TRUE;
     }
@@ -1967,6 +2108,7 @@ void pin_create_whiteboard(int w, int h) {
         snprintf(p->group, sizeof(p->group), "白板");
         pin_toggle_edit_mode(p);
         p->edit_tool = TOOL_PEN;
+        pin_sync_edit_bar_state(p);
     }
 }
 

@@ -318,7 +318,7 @@ void diff_show_surfaces(cairo_surface_t *a, cairo_surface_t *b,
     gtk_window_set_title(GTK_WINDOW(win), "Sholuna 视觉 Diff 对比器");
     gtk_window_set_default_size(GTK_WINDOW(win), 880, 620);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);

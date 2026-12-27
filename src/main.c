@@ -66,6 +66,7 @@ static void dispatch_cmd(const char *line, int cfd) {
     else if (strcmp(cmd, "pin-window") == 0) overlay_start(OVERLAY_PIN_LIVE);
     else if (strcmp(cmd, "whiteboard") == 0) pin_create_whiteboard(800, 520);
     else if (strcmp(cmd, "gallery") == 0) gallery_show_window();
+    else if (strcmp(cmd, "prefs") == 0) tray_show_preferences();
     else if (strcmp(cmd, "formula") == 0) overlay_start(OVERLAY_FORMULA);
     else if (strcmp(cmd, "table") == 0) overlay_start(OVERLAY_TABLE);
     else if (strcmp(cmd, "qrgen") == 0) {
@@ -871,7 +872,7 @@ static int run_self_test(void) {
     {
         actions_load();
         int ac = actions_count();
-        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.0.0 schema verified\n", ac);
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.1.0 schema verified\n", ac);
     }
 
     /* 19. Pure-C Code 39 + 90-deg Vertical EAN-13 + High-version QR (v15+) roundtrip */
@@ -1119,7 +1120,7 @@ static void print_usage(void) {
         "  sholuna toggle-hotkeys         Enable/disable native X11 global hotkeys\n"
         "  sholuna unclickthrough         Disable click-through on all pins\n"
         "  sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [output]\n"
-        "  sholuna gallery | whiteboard | formula | table | qrgen | action <name>\n"
+        "  sholuna gallery | prefs | whiteboard | formula | table | qrgen | action <name>\n"
         "  sholuna ask | watch | diff [imgA imgB] | reedit <png>\n"
         "  sholuna ws-save <name> | ws-load <name> | ws-list | search <query>\n"
         "  sholuna copy <path>            Smart lossless copy (chat URI / app PNG)\n"
@@ -1222,7 +1223,7 @@ int main(int argc, char **argv) {
         strcmp(cmd, "ask") == 0 || strcmp(cmd, "watch") == 0 || strcmp(cmd, "diff") == 0 ||
         strcmp(cmd, "color") == 0 || strcmp(cmd, "ball") == 0 || strcmp(cmd, "close-pins") == 0 ||
         strcmp(cmd, "toggle-pins") == 0 || strcmp(cmd, "toggle-hotkeys") == 0 ||
-        strcmp(cmd, "unclickthrough") == 0 || strcmp(cmd, "gallery") == 0 ||
+        strcmp(cmd, "unclickthrough") == 0 || strcmp(cmd, "gallery") == 0 || strcmp(cmd, "prefs") == 0 ||
         strcmp(cmd, "whiteboard") == 0 || strcmp(cmd, "formula") == 0 ||
         strcmp(cmd, "table") == 0 || strcmp(cmd, "qrgen") == 0) {
         if (!ensure_daemon_running(self_exe, g_app.socket_path)) {

@@ -58,7 +58,7 @@ static void on_card_tags(GtkButton *b, gpointer d) {
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
         "编辑标签", GTK_WINDOW(g_gal.win), GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存", GTK_RESPONSE_ACCEPT, NULL);
-    gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
+    theme_apply_dark_window(dlg);
     GtkWidget *ent = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(ent), "逗号或空格分隔，如 bug,UI,需求");
     gtk_entry_set_text(GTK_ENTRY(ent), cur);
@@ -98,7 +98,7 @@ static void add_history_card(const char *path, int w, int h, int64_t sz_bytes,
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_set_size_request(card, 192, -1);
     gtk_container_set_border_width(GTK_CONTAINER(card), 6);
-    gtk_style_context_add_class(gtk_widget_get_style_context(card), "sholuna-hud");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card), "sholuna-card");
 
     GtkWidget *img = NULL;
     GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, 180, 108, TRUE, NULL);
@@ -322,7 +322,7 @@ void gallery_show_window(void) {
     gtk_window_set_title(GTK_WINDOW(win), "Sholuna 截图历史与贴图管理器");
     gtk_window_set_default_size(GTK_WINDOW(win), 880, 580);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     g_signal_connect(win, "destroy", G_CALLBACK(on_gal_destroy), NULL);
     g_signal_connect(win, "key-press-event", G_CALLBACK(on_gal_key), NULL);
     g_signal_connect(win, "delete-event", G_CALLBACK(on_gal_delete), NULL);
@@ -382,14 +382,27 @@ void gallery_show_window(void) {
     g_signal_connect(bt, "clicked", G_CALLBACK(on_gal_thumb), GINT_TO_POINTER(1));
     g_signal_connect(be, "clicked", G_CALLBACK(on_gal_thumb), GINT_TO_POINTER(0));
     g_signal_connect(bre, "clicked", G_CALLBACK(on_gal_restore), NULL);
+    GtkWidget *bar_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(bar_card), "sholuna-card");
+    GtkWidget *bar_title = gtk_label_new("活跃贴图操作");
+    gtk_widget_set_halign(bar_title, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(bar_title), "sholuna-card-title");
+    gtk_box_pack_start(GTK_BOX(bar_card), bar_title, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bw, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bm, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bdf, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bt, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), be, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bre, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(t2), bar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar_card), bar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(t2), bar_card, FALSE, FALSE, 0);
 
+    GtkWidget *ws_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ws_card), "sholuna-card");
+    GtkWidget *ws_title = gtk_label_new("贴图工作区 (保存 / 恢复)");
+    gtk_widget_set_halign(ws_title, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ws_title), "sholuna-card-title");
+    gtk_box_pack_start(GTK_BOX(ws_card), ws_title, FALSE, FALSE, 0);
     GtkWidget *wbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     g_gal.ws_entry = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(g_gal.ws_entry), "工作区名称 (如 ui-review)");
@@ -403,7 +416,8 @@ void gallery_show_window(void) {
     gtk_box_pack_start(GTK_BOX(wbar), bws, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(wbar), g_gal.ws_combo, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(wbar), bwl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(t2), wbar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(ws_card), wbar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(t2), ws_card, FALSE, FALSE, 0);
 
     GtkWidget *sc2 = gtk_scrolled_window_new(NULL, NULL);
     g_gal.pin_list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);

@@ -1090,7 +1090,7 @@ static void open_longshot_crop_window(cairo_surface_t *surf, int x, int y) {
     gtk_window_set_title(GTK_WINDOW(win), "Sholuna 长截图裁剪与分段");
     gtk_window_set_default_size(GTK_WINDOW(win), 460, 260);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);

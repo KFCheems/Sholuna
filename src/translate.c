@@ -349,7 +349,7 @@ static gboolean tr_done_idle(gpointer data) {
     gtk_window_set_default_size(GTK_WINDOW(win), 620, 420);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);

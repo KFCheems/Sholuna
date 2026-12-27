@@ -613,7 +613,7 @@ static void open_trim_window(const char *mkv_path, const char *fmt, int fps) {
     gtk_window_set_default_size(GTK_WINDOW(win), 520, 420);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1116,8 +1116,9 @@ void recorder_start(Rect r) {
     g_rec.btn_pause = gtk_button_new_with_label("暂停");
     gtk_widget_set_sensitive(g_rec.btn_pause, FALSE);
     g_rec.lbl_time = gtk_label_new("00:00");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_rec.lbl_time), "sholuna-mono");
     g_rec.btn_rec = gtk_button_new_with_label("开始");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_rec.btn_rec), "sholuna-accent");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_rec.btn_rec), "sholuna-danger");
     g_rec.btn_cancel = gtk_button_new_with_label("取消");
 
     g_signal_connect(g_rec.btn_draw, "toggled", G_CALLBACK(on_rec_draw_toggle), NULL);
@@ -1127,15 +1128,17 @@ void recorder_start(Rect r) {
 
     gtk_box_pack_start(GTK_BOX(box), g_rec.combo_fmt, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.combo_fps, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), g_rec.combo_cd, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 4);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_fx, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_mouse, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), g_rec.combo_cd, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_sys, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_mic, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_cam, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), gtk_separator_new(GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 4);
     gtk_box_pack_start(GTK_BOX(box), g_rec.btn_draw, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), g_rec.lbl_time, FALSE, FALSE, 3);
     gtk_box_pack_start(GTK_BOX(box), g_rec.btn_pause, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), g_rec.lbl_time, FALSE, FALSE, 4);
     gtk_box_pack_start(GTK_BOX(box), g_rec.btn_rec, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.btn_cancel, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(hw), box);

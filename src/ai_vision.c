@@ -457,7 +457,7 @@ static gboolean formula_done_idle(gpointer d) {
     gtk_window_set_default_size(GTK_WINDOW(win), 580, 340);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -759,7 +759,7 @@ static gboolean table_done_idle(gpointer d) {
     gtk_window_set_default_size(GTK_WINDOW(win), 660, 360);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -1131,7 +1131,7 @@ void ai_ask_run_on_surface(cairo_surface_t *surf) {
     gtk_window_set_default_size(GTK_WINDOW(win), 740, 560);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
-    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    theme_apply_dark_window(win);
     ctx->win = win;
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
