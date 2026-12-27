@@ -9,6 +9,7 @@ SRCS = \
 	src/config.c \
 	src/hotkey.c \
 	src/capture.c \
+	src/detect.c \
 	src/png_io.c \
 	src/clipboard.c \
 	src/qr.c \

@@ -13,11 +13,11 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "3.0.0"
+#define SHOLUNA_VERSION "3.1.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 24
 #define MAX_PINS 64
-#define MAX_WIN_RECTS 512
+#define MAX_WIN_RECTS 2048
 #define MAX_SNAPSHOTS 5
 #define MAX_PIN_TRASH 16
 
@@ -213,6 +213,9 @@ cairo_surface_t *capture_region_shm(int x, int y, int w, int h);
 cairo_surface_t *capture_screen_shm(Rect *out_bounds);
 void capture_list_window_rects(WinRectList *list);
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds);
+int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
+                                Rect *out_stack, int max_stack);
+void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list);
 Display *capture_xdisplay(void);
 void snapshot_push_surface(cairo_surface_t *s);
 void snapshot_push_surface_async(cairo_surface_t *s);
@@ -333,13 +336,26 @@ typedef struct {
     int h;
     int cap_h;
     int max_h;
-    uint8_t *prev_rgb;
-    uint8_t *top_static_rgb;
+    int frame_h;
+    int cur_y;             /* Logical canvas Y corresponding to row 0 of anchor_rgb */
+    uint8_t *anchor_rgb;   /* Last matched frame RGB24 (never overwritten on failed match) */
+    uint8_t *anchor_gray;  /* Cached grayscale of anchor_rgb */
     uint8_t *bot_static_rgb;
-    int top_static;
-    int bot_static;
+    int top_cut;           /* Top of active scrolling band */
+    int bot_cut;           /* Bottom (exclusive) of active scrolling band */
+    int bot_static;        /* Height of bottom static footer (frame_h - bot_cut) */
+    int dyn_x0;
+    int dyn_x1;
+    int sidebar_fill_y;
+    int prev_copy_x0;
+    bool sbar_locked;
+    int sbar_x0;
+    int sbar_fill_y;
+    uint8_t sbar_col_rgb[24 * 3];
     bool static_locked;
     int frame_count;
+    int fail_streak;
+    double last_match_err;
 } ScrollStitcher;
 
 bool stitcher_init(ScrollStitcher *st, int w, int max_h);

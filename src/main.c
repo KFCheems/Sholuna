@@ -388,42 +388,100 @@ static int run_self_test(void) {
         fails++;
     }
 
-    /* 6. ScrollStitcher forward (+80, +80) + scroll-back auto-trim (-50) */
-    const int sw = 200, fh = 220, hdr = 40, ftr = 30, body_total = 460;
-    uint8_t *full_body = malloc((size_t)sw * body_total * 3);
-    uint8_t *frame = malloc((size_t)sw * fh * 3);
+    /* 6. Hard Pyramid + cmpMask ScrollStitcher Stress Test:
+     *    fixed top header (48) + fixed bottom footer (44) + fixed left sidebar (120)
+     *    + moving right scrollbar (14) + 90px blank whitespace gap
+     *    + forward (+75, +95, +110) + corrupted frame (anchor preserved!) + scroll-back (-60) */
+    const int sw = 400, fh = 320, hdr = 48, ftr = 44, sidebar = 120, sbar = 14;
+    const int body_total = 700;
+    uint8_t *full_body = malloc((size_t)sw * body_total * 3u);
+    uint8_t *frame = malloc((size_t)sw * fh * 3u);
     for (int y = 0; y < body_total; y++) {
         for (int x = 0; x < sw; x++) {
-            uint8_t *p = full_body + ((size_t)y * sw + x) * 3;
-            int bar = ((y / 17) * 53 + (y % 17) * 11) & 0xFF;
-            int col = ((x / 19) * 37 + y * 5) & 0xFF;
-            p[0] = (uint8_t)((bar + (x & 31) * 4) & 0xFF);
-            p[1] = (uint8_t)((col + y * 13) & 0xFF);
-            p[2] = (uint8_t)(((y * 29) ^ (x * 7)) & 0xFF);
+            uint8_t *p = full_body + ((size_t)y * sw + x) * 3u;
+            if (x < sidebar) {
+                p[0] = 0x24; p[1] = 0x28; p[2] = 0x34;
+            } else if (y >= 110 && y < 200) {
+                /* 90px pure-white blank whitespace gap */
+                p[0] = 255; p[1] = 255; p[2] = 255;
+            } else {
+                /* High-contrast varied content bands so every row has unique signature */
+                int band = y / 19;
+                int sub = y % 19;
+                int col = x - sidebar;
+                if (sub < 10 && ((col / 14 + band * 3) % 2 == 0)) {
+                    p[0] = (uint8_t)((40 + band * 23 + col * 3) & 0xFF);
+                    p[1] = (uint8_t)((70 + band * 41 + sub * 17) & 0xFF);
+                    p[2] = (uint8_t)((120 + (band * 59 ^ col * 5)) & 0xFF);
+                } else {
+                    p[0] = 248; p[1] = 249; p[2] = 251;
+                }
+            }
         }
     }
     ScrollStitcher st; stitcher_init(&st, sw, 4000);
-    int offsets[] = {0, 80, 160, 110};
-    int res[4] = {0};
-    for (int step = 0; step < 4; step++) {
+    int offsets[] = {0, 75, 170, 280, -999 /* corrupted */, 220};
+    int res[6] = {0};
+    for (int step = 0; step < 6; step++) {
         int off = offsets[step];
-        for (int y = 0; y < fh; y++) {
-            uint8_t *fr = frame + (size_t)y * sw * 3;
-            if (y < hdr) memset(fr, 0x33, (size_t)sw * 3);
-            else if (y >= fh - ftr) memset(fr, 0xCC, (size_t)sw * 3);
-            else memcpy(fr, full_body + (size_t)(off + y - hdr) * sw * 3, (size_t)sw * 3);
+        if (off == -999) {
+            /* Completely unmatched random noise/stripe frame */
+            for (int y = 0; y < fh; y++) {
+                uint8_t *fr = frame + (size_t)y * sw * 3u;
+                for (int x = 0; x < sw; x++) {
+                    fr[x * 3] = (uint8_t)((x * 31 + y * 17) & 0xFF);
+                    fr[x * 3 + 1] = (uint8_t)((x * 7 ^ y * 53) & 0xFF);
+                    fr[x * 3 + 2] = (uint8_t)((x * 13 + y * 29) & 0xFF);
+                }
+            }
+        } else {
+            int thumb_y = hdr + (off * (fh - hdr - ftr - 40)) / 300;
+            for (int y = 0; y < fh; y++) {
+                uint8_t *fr = frame + (size_t)y * sw * 3u;
+                if (y < hdr) {
+                    for (int x = 0; x < sw; x++) { fr[x * 3] = 0x20; fr[x * 3 + 1] = 0x25; fr[x * 3 + 2] = 0x30; }
+                } else if (y >= fh - ftr) {
+                    for (int x = 0; x < sw; x++) { fr[x * 3] = 0xE2; fr[x * 3 + 1] = 0xE6; fr[x * 3 + 2] = 0xEE; }
+                } else {
+                    memcpy(fr, full_body + (size_t)(off + y - hdr) * sw * 3u, (size_t)sw * 3u);
+                    /* Moving right scrollbar thumb */
+                    bool in_thumb = (y >= thumb_y && y < thumb_y + 40);
+                    for (int x = sw - sbar; x < sw; x++) {
+                        uint8_t v = in_thumb ? 0x70 : 0xEB;
+                        fr[x * 3] = fr[x * 3 + 1] = fr[x * 3 + 2] = v;
+                    }
+                }
+            }
         }
         res[step] = stitcher_add_frame(&st, frame, fh);
     }
     cairo_surface_t *stitched = stitcher_finalize_surface(&st);
     int got_h = stitched ? cairo_image_surface_get_height(stitched) : -1;
-    int exp_h = fh + 110;
+    int exp_h = fh + 220;
+    int bad_px = 0;
+    if (stitched && got_h == exp_h) {
+        cairo_surface_flush(stitched);
+        const uint8_t *sd = cairo_image_surface_get_data(stitched);
+        int ss = cairo_image_surface_get_stride(stitched);
+        for (int y = hdr; y < exp_h - ftr; y++) {
+            const uint32_t *row = (const uint32_t *)(sd + (size_t)y * (size_t)ss);
+            const uint8_t *gt = full_body + (size_t)(y - hdr) * sw * 3u;
+            for (int x = sidebar; x < sw - 20; x++) {
+                uint32_t px = row[x];
+                if (((px >> 16) & 0xFF) != gt[x * 3] ||
+                    ((px >> 8) & 0xFF) != gt[x * 3 + 1] ||
+                    (px & 0xFF) != gt[x * 3 + 2]) bad_px++;
+            }
+        }
+    }
     free(full_body); free(frame); stitcher_free(&st);
     if (stitched) cairo_surface_destroy(stitched);
-    if (res[1] == 80 && res[2] == 80 && res[3] == -2 && got_h == exp_h) {
-        printf("[PASS] 6. ScrollStitcher (+80,+80, trim -50): final_h=%d\n", got_h);
+    if (res[1] == 75 && res[2] == 95 && res[3] == 110 && res[4] == -1 && res[5] == -2 &&
+        got_h == exp_h && bad_px == 0) {
+        printf("[PASS] 6. Pyramid+cmpMask ScrollStitcher (+75,+95,+110, bad=-1, trim -60): final_h=%d, 0 bad px\n", got_h);
     } else {
-        printf("[FAIL] 6. ScrollStitcher (res=%d,%d,%d final_h=%d exp=%d)\n", res[1], res[2], res[3], got_h, exp_h);
+        printf("[FAIL] 6. ScrollStitcher (res=%d,%d,%d,%d,%d final_h=%d exp=%d bad_px=%d)\n",
+               res[1], res[2], res[3], res[4], res[5], got_h, exp_h, bad_px);
         fails++;
     }
 
@@ -536,6 +594,65 @@ static int run_self_test(void) {
         fails++;
     }
 
+    /* 11. Pixel-level UI element detection (sidebar, header, borderless bubble, rounded input, button) */
+    cairo_surface_t *ui = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1280, 800);
+    cairo_t *ucr = cairo_create(ui);
+    cairo_set_source_rgb(ucr, 1.0, 1.0, 1.0); cairo_paint(ucr);
+    /* Left sidebar (0..220) */
+    cairo_set_source_rgb(ucr, 0xF5 / 255.0, 0xF6 / 255.0, 0xF8 / 255.0);
+    cairo_rectangle(ucr, 0, 0, 220, 800); cairo_fill(ucr);
+    cairo_set_source_rgb(ucr, 0xDD / 255.0, 0xE0 / 255.0, 0xE6 / 255.0);
+    cairo_rectangle(ucr, 220, 0, 1, 800); cairo_fill(ucr);
+    /* Top header (220..1280, 0..48) */
+    cairo_set_source_rgb(ucr, 0xFA / 255.0, 0xFB / 255.0, 0xFC / 255.0);
+    cairo_rectangle(ucr, 221, 0, 1059, 48); cairo_fill(ucr);
+    cairo_set_source_rgb(ucr, 0xDD / 255.0, 0xE0 / 255.0, 0xE6 / 255.0);
+    cairo_rectangle(ucr, 221, 48, 1059, 1); cairo_fill(ucr);
+    /* Borderless light-gray chat bubble (#F2F4F7 on #FFFFFF, 720..1120, 120..210) */
+    cairo_set_source_rgb(ucr, 0xF2 / 255.0, 0xF4 / 255.0, 0xF7 / 255.0);
+    cairo_rectangle(ucr, 720, 120, 400, 90); cairo_fill(ucr);
+    /* Bordered rounded input box (320..1120, 680..760) */
+    cairo_set_source_rgb(ucr, 0xFF / 255.0, 0xFF / 255.0, 0xFF / 255.0);
+    cairo_rectangle(ucr, 320, 680, 800, 80); cairo_fill_preserve(ucr);
+    cairo_set_source_rgb(ucr, 0xC8 / 255.0, 0xCE / 255.0, 0xD8 / 255.0);
+    cairo_set_line_width(ucr, 1.5); cairo_stroke(ucr);
+    /* Colored CTA button inside input box (960..1080, 700..740) */
+    cairo_set_source_rgb(ucr, 0x1A / 255.0, 0x8F / 255.0, 0xE3 / 255.0);
+    cairo_rectangle(ucr, 960, 700, 120, 40); cairo_fill(ucr);
+    cairo_destroy(ucr);
+    cairo_surface_flush(ui);
+
+    WinRectList ulist;
+    memset(&ulist, 0, sizeof(ulist));
+    Rect ubounds = {0, 0, 1280, 800};
+    ulist.items[0] = (WinRectEntry){ .rect = ubounds, .z_group = 0, .is_child = false };
+    ulist.count = 1;
+    int64_t dt0 = g_get_monotonic_time();
+    detect_ui_regions_on_surface(ui, &ulist);
+    double detect_ms = (double)(g_get_monotonic_time() - dt0) / 1000.0;
+    cairo_surface_destroy(ui);
+
+    Rect r_bub = capture_find_window_at(&ulist, 900, 165, ubounds);
+    Rect r_inp = capture_find_window_at(&ulist, 500, 720, ubounds);
+    Rect r_btn = capture_find_window_at(&ulist, 1020, 720, ubounds);
+    Rect r_sbr = capture_find_window_at(&ulist, 100, 400, ubounds);
+    bool bub_ok = abs(r_bub.x - 720) <= 4 && abs(r_bub.y - 120) <= 4 && abs(r_bub.w - 400) <= 6 && abs(r_bub.h - 90) <= 6;
+    bool inp_ok = abs(r_inp.x - 320) <= 4 && abs(r_inp.y - 680) <= 4 && abs(r_inp.w - 800) <= 6 && abs(r_inp.h - 80) <= 6;
+    bool btn_ok = abs(r_btn.x - 960) <= 4 && abs(r_btn.y - 700) <= 4 && abs(r_btn.w - 120) <= 6 && abs(r_btn.h - 40) <= 6;
+    bool sbr_ok = abs(r_sbr.x - 0) <= 4 && abs(r_sbr.y - 0) <= 4 && abs(r_sbr.w - 220) <= 6 && abs(r_sbr.h - 800) <= 6;
+    if (bub_ok && inp_ok && btn_ok && sbr_ok) {
+        printf("[PASS] 11. Pixel UI Element Detector (%d rects, %.1f ms): bubble/input/btn/sidebar exact\n",
+               ulist.count, detect_ms);
+    } else {
+        printf("[FAIL] 11. Pixel UI Detector (n=%d %.1fms): bub=%d,%d %dx%d inp=%d,%d %dx%d btn=%d,%d %dx%d sbr=%d,%d %dx%d\n",
+               ulist.count, detect_ms,
+               r_bub.x, r_bub.y, r_bub.w, r_bub.h,
+               r_inp.x, r_inp.y, r_inp.w, r_inp.h,
+               r_btn.x, r_btn.y, r_btn.w, r_btn.h,
+               r_sbr.x, r_sbr.y, r_sbr.w, r_sbr.h);
+        fails++;
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -566,7 +683,7 @@ static void print_usage(void) {
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (10/10)\n"
+        "  sholuna --self-test            Run automated verification suite (11/11)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }

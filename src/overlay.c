@@ -100,6 +100,9 @@ typedef struct {
     bool has_sel;
     Rect sel;
     Rect hover_win;
+    Rect hover_stack[32];
+    int hover_stack_count;
+    int hover_level;
     int mx, my;
     int press_x, press_y;
     int last_mx, last_my;
@@ -118,6 +121,7 @@ typedef struct {
     bool hide_toolbar;
     bool mag_hidden;
     bool win_detect_disabled;
+    bool window_only_mode;
     ColorFormat color_fmt;
 
     AnnotList annots;
@@ -1217,8 +1221,13 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         else if (g_ov.mode == OVERLAY_PIN_LIVE) snprintf(hint, sizeof(hint), "动态窗口贴图：框选需要实时镜像的区域");
         else if (g_ov.mode == OVERLAY_SNIP_COPY) snprintf(hint, sizeof(hint), "截屏并直接复制：框选区域或单击窗口后立即复制");
         else if (g_ov.mode == OVERLAY_COLOR) snprintf(hint, sizeof(hint), "取色器：点击/按 C 复制色值 · Shift 切换 HEX/RGB/HSL");
-        else if (sn > 1) snprintf(hint, sizeof(hint), "拖动框选/单击窗口 · R 上次区域 · , / . 历史快照 (%d/%d) · Esc 取消", g_ov.snap_idx + 1, sn);
-        else snprintf(hint, sizeof(hint), "拖动框选/单击窗口 · R 上次区域 · WASD 微调 · C 取色 · Alt 放大镜 · Esc 取消");
+        else if (g_ov.win_detect_disabled) snprintf(hint, sizeof(hint), "自由框选 (元素探测已关) · Tab 开启智能元素 · R 上次区域 · Esc 取消");
+        else if (g_ov.window_only_mode) snprintf(hint, sizeof(hint), "仅窗口模式 · 单击选窗口 · Tab 关闭探测 · R 上次区域 · Esc 取消");
+        else if (g_ov.hover_stack_count > 1)
+            snprintf(hint, sizeof(hint), "智能元素 (%d/%d) · 滚轮/[/] 切父子级 · Tab 仅窗口 · R 上次 · ,/. 快照(%d/%d) · Esc 取消",
+                     g_ov.hover_level + 1, g_ov.hover_stack_count, g_ov.snap_idx + 1, sn > 0 ? sn : 1);
+        else if (sn > 1) snprintf(hint, sizeof(hint), "智能元素 · 滚轮切父子级 · Tab 仅窗口 · R 上次区域 · ,/. 历史快照(%d/%d) · Esc 取消", g_ov.snap_idx + 1, sn);
+        else snprintf(hint, sizeof(hint), "智能元素 · 拖动框选/单击元素 · 滚轮切父子级 · Tab 仅窗口 · R 上次 · Esc 取消");
 
         PangoLayout *lo = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 10");
@@ -1540,6 +1549,55 @@ static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
     return TRUE;
 }
 
+static Rect find_toplevel_window_at(int mx, int my) {
+    int top_group = INT_MAX;
+    Rect best = g_ov.screen_bounds;
+    bool found = false;
+    for (int i = 0; i < g_ov.win_rects.count; i++) {
+        const WinRectEntry *e = &g_ov.win_rects.items[i];
+        if (e->is_child) continue;
+        const Rect *r = &e->rect;
+        if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
+            if (!found || e->z_group < top_group) {
+                top_group = e->z_group;
+                best = *r;
+                found = true;
+            }
+        }
+    }
+    return best;
+}
+
+static void update_hover_region(int mx, int my, bool preserve_level) {
+    if (g_ov.win_detect_disabled) {
+        g_ov.hover_win = (Rect){0};
+        g_ov.hover_stack_count = 0;
+        g_ov.hover_level = 0;
+        return;
+    }
+    if (g_ov.window_only_mode) {
+        g_ov.hover_win = find_toplevel_window_at(mx, my);
+        g_ov.hover_stack[0] = g_ov.hover_win;
+        g_ov.hover_stack_count = 1;
+        g_ov.hover_level = 0;
+        return;
+    }
+    Rect new_stack[32];
+    int n = capture_get_window_stack_at(&g_ov.win_rects, mx, my, g_ov.screen_bounds, new_stack, 32);
+    bool keep = preserve_level;
+    if (!keep && g_ov.hover_stack_count > 0 && n > 0 &&
+        g_ov.hover_stack[0].x == new_stack[0].x && g_ov.hover_stack[0].y == new_stack[0].y &&
+        g_ov.hover_stack[0].w == new_stack[0].w && g_ov.hover_stack[0].h == new_stack[0].h) {
+        keep = true;
+    }
+    for (int i = 0; i < n; i++) g_ov.hover_stack[i] = new_stack[i];
+    g_ov.hover_stack_count = n;
+    if (!keep) g_ov.hover_level = 0;
+    else if (g_ov.hover_level >= n) g_ov.hover_level = n - 1;
+    else if (g_ov.hover_level < 0) g_ov.hover_level = 0;
+    g_ov.hover_win = n > 0 ? g_ov.hover_stack[g_ov.hover_level] : g_ov.screen_bounds;
+}
+
 static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
     (void)w; (void)data;
     int mx = (int)ev->x, my = (int)ev->y;
@@ -1582,8 +1640,7 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
         }
     } else {
         if (!g_ov.has_sel) {
-            if (g_ov.win_detect_disabled) g_ov.hover_win = (Rect){0};
-            else g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, mx, my, g_ov.screen_bounds);
+            update_hover_region(mx, my, false);
         }
         int nh = -1;
         if (g_ov.tb.visible && mx >= g_ov.tb.x && mx <= g_ov.tb.x + g_ov.tb.w &&
@@ -1638,6 +1695,16 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
 
 static gboolean on_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer data) {
     (void)w; (void)data;
+    if (!g_ov.has_sel && !g_ov.win_detect_disabled && !g_ov.window_only_mode && g_ov.hover_stack_count > 1) {
+        if (ev->direction == GDK_SCROLL_UP) {
+            if (g_ov.hover_level < g_ov.hover_stack_count - 1) g_ov.hover_level++;
+        } else if (ev->direction == GDK_SCROLL_DOWN) {
+            if (g_ov.hover_level > 0) g_ov.hover_level--;
+        }
+        g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
+        gtk_widget_queue_draw(g_ov.area);
+        return TRUE;
+    }
     if (subbar_should_show()) {
         Annotation *sel_a = (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count)
                                 ? &g_ov.annots.items[g_ov.sel_annot_idx] : NULL;
@@ -1705,7 +1772,17 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
             if (g_ov.my < 0) g_ov.my = 0;
             if (g_ov.mx >= g_ov.screen_bounds.w) g_ov.mx = g_ov.screen_bounds.w - 1;
             if (g_ov.my >= g_ov.screen_bounds.h) g_ov.my = g_ov.screen_bounds.h - 1;
-            if (!g_ov.win_detect_disabled) g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, g_ov.mx, g_ov.my, g_ov.screen_bounds);
+            update_hover_region(g_ov.mx, g_ov.my, false);
+            gtk_widget_queue_draw(g_ov.area); return TRUE;
+        }
+        if (kv == GDK_KEY_bracketright && !g_ov.win_detect_disabled && !g_ov.window_only_mode && g_ov.hover_stack_count > 1) {
+            if (g_ov.hover_level < g_ov.hover_stack_count - 1) g_ov.hover_level++;
+            g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
+            gtk_widget_queue_draw(g_ov.area); return TRUE;
+        }
+        if (kv == GDK_KEY_bracketleft && !g_ov.win_detect_disabled && !g_ov.window_only_mode && g_ov.hover_stack_count > 1) {
+            if (g_ov.hover_level > 0) g_ov.hover_level--;
+            g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
             gtk_widget_queue_draw(g_ov.area); return TRUE;
         }
         if (kv == GDK_KEY_r || kv == GDK_KEY_R) {
@@ -1740,8 +1817,17 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     if (ctrl && (kv == GDK_KEY_t || kv == GDK_KEY_T)) { finish_pin(); return TRUE; }
     if (!ctrl && !alt && kv == GDK_KEY_Tab) {
         if (g_ov.has_sel) { finish_pin(); return TRUE; }
-        g_ov.win_detect_disabled = !g_ov.win_detect_disabled;
-        g_ov.hover_win = g_ov.win_detect_disabled ? (Rect){0} : capture_find_window_at(&g_ov.win_rects, g_ov.mx, g_ov.my, g_ov.screen_bounds);
+        /* Cycle: Smart Element -> Window Only -> Free Crosshair (Off) */
+        if (!g_ov.win_detect_disabled && !g_ov.window_only_mode) {
+            g_ov.window_only_mode = true;
+        } else if (!g_ov.win_detect_disabled && g_ov.window_only_mode) {
+            g_ov.window_only_mode = false;
+            g_ov.win_detect_disabled = true;
+        } else {
+            g_ov.win_detect_disabled = false;
+            g_ov.window_only_mode = false;
+        }
+        update_hover_region(g_ov.mx, g_ov.my, false);
         gtk_widget_queue_draw(g_ov.area); return TRUE;
     }
     if (g_ov.has_sel && !ctrl && !alt && kv == GDK_KEY_space) {
@@ -1869,6 +1955,7 @@ void overlay_start(OverlayMode mode) {
     capture_list_window_rects(&g_ov.win_rects);
     g_ov.bg = capture_screen_shm(&g_ov.screen_bounds);
     if (!g_ov.bg) { sholuna_notify("Sholuna 错误", "无法抓取 X11 屏幕画面"); return; }
+    detect_ui_regions_on_surface(g_ov.bg, &g_ov.win_rects);
     snapshot_push_surface_async(g_ov.bg);
 
     Display *dpy = capture_xdisplay();
@@ -1876,7 +1963,7 @@ void overlay_start(OverlayMode mode) {
         Window r_ret, c_ret; int rx = 0, ry = 0, wx = 0, wy = 0; unsigned int mask = 0;
         if (XQueryPointer(dpy, DefaultRootWindow(dpy), &r_ret, &c_ret, &rx, &ry, &wx, &wy, &mask)) {
             g_ov.mx = rx; g_ov.my = ry;
-            g_ov.hover_win = capture_find_window_at(&g_ov.win_rects, rx, ry, g_ov.screen_bounds);
+            update_hover_region(rx, ry, false);
         }
     }
 

@@ -259,7 +259,7 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 3.0 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 3.1 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 700, 500);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
@@ -500,7 +500,7 @@ void tray_show_preferences(void) {
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 3.0", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 3.1", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -511,7 +511,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 3.0 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 3.1 高清无损截图贴图");
     g_menu = gtk_menu_new();
     g_object_ref_sink(g_menu);
     app_indicator_set_menu(g_ind, GTK_MENU(g_menu));

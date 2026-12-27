@@ -386,10 +386,28 @@ void capture_list_window_rects(WinRectList *list) {
     XSetErrorHandler(old_handler);
 }
 
-Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds) {
-    /* Pass 1: find topmost visible top-level window (minimum z_group) containing (mx, my) */
+typedef struct {
+    Rect rect;
+    int64_t area;
+} RectArea;
+
+static int cmp_rect_area(const void *a, const void *b) {
+    int64_t da = ((const RectArea *)a)->area;
+    int64_t db = ((const RectArea *)b)->area;
+    return (da > db) - (da < db);
+}
+
+int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
+                                Rect *out_stack, int max_stack) {
+    if (!out_stack || max_stack <= 0) return 0;
+    if (!list || list->count <= 0) {
+        out_stack[0] = screen_bounds;
+        return 1;
+    }
+
+    /* Step 1: find topmost visible top-level window (minimum z_group) containing (mx, my) */
     int top_group = INT_MAX;
-    Rect best = screen_bounds;
+    Rect top_win = screen_bounds;
     bool found_top = false;
     for (int i = 0; i < list->count; i++) {
         const WinRectEntry *e = &list->items[i];
@@ -398,28 +416,65 @@ Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen
         if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
             if (!found_top || e->z_group < top_group) {
                 top_group = e->z_group;
-                best = *r;
+                top_win = *r;
                 found_top = true;
             }
         }
     }
-    if (!found_top) return screen_bounds;
+    if (!found_top) {
+        out_stack[0] = screen_bounds;
+        return 1;
+    }
 
-    /* Pass 2: pick smallest child sub-rect belonging ONLY to that topmost window */
-    int64_t best_area = (int64_t)best.w * (int64_t)best.h;
-    for (int i = 0; i < list->count; i++) {
+    /* Step 2: gather all entries belonging to top_group containing (mx, my) */
+    RectArea cands[128];
+    int nc = 0;
+    for (int i = 0; i < list->count && nc < 128; i++) {
         const WinRectEntry *e = &list->items[i];
-        if (!e->is_child || e->z_group != top_group) continue;
+        if (e->z_group != top_group) continue;
         const Rect *r = &e->rect;
         if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
-            int64_t area = (int64_t)r->w * (int64_t)r->h;
-            if (area > 0 && area < best_area) {
-                best = *r;
-                best_area = area;
-            }
+            cands[nc].rect = *r;
+            cands[nc].area = (int64_t)r->w * (int64_t)r->h;
+            nc++;
         }
     }
-    return best;
+    if (nc == 0) {
+        cands[0].rect = top_win;
+        cands[0].area = (int64_t)top_win.w * (int64_t)top_win.h;
+        nc = 1;
+    }
+
+    qsort(cands, (size_t)nc, sizeof(RectArea), cmp_rect_area);
+
+    int out_n = 0;
+    for (int i = 0; i < nc && out_n < max_stack; i++) {
+        const Rect *r = &cands[i].rect;
+        bool dup = false;
+        for (int k = 0; k < out_n; k++) {
+            if (abs(out_stack[k].x - r->x) <= 4 && abs(out_stack[k].y - r->y) <= 4 &&
+                abs(out_stack[k].w - r->w) <= 4 && abs(out_stack[k].h - r->h) <= 4) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out_stack[out_n++] = *r;
+    }
+
+    if (out_n < max_stack) {
+        int64_t sarea = (int64_t)screen_bounds.w * (int64_t)screen_bounds.h;
+        int64_t larea = out_n > 0 ? (int64_t)out_stack[out_n - 1].w * (int64_t)out_stack[out_n - 1].h : 0;
+        if (out_n == 0 || sarea > larea + 100) {
+            out_stack[out_n++] = screen_bounds;
+        }
+    }
+    return out_n;
+}
+
+Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds) {
+    Rect stack[4];
+    int n = capture_get_window_stack_at(list, mx, my, screen_bounds, stack, 4);
+    return n > 0 ? stack[0] : screen_bounds;
 }
 
 /* ---- Snapshot History Ring (0 MB idle RAM, stored in $XDG_RUNTIME_DIR/sholuna-snaps/) ---- */
