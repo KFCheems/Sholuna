@@ -13,7 +13,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "2.1.0"
+#define SHOLUNA_VERSION "2.2.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 24
 #define MAX_PINS 64
@@ -22,9 +22,9 @@
 #define MAX_PIN_TRASH 16
 
 typedef enum {
-    COPY_MODE_FILE = 0,   /* Default: text/uri-list + x-special/gnome-copied-files ONLY (anti-chat-compression) */
-    COPY_MODE_IMAGE = 1,  /* image/png lossless bytes */
-    COPY_MODE_BOTH = 2    /* file URI + image/png */
+    COPY_MODE_AUTO = 0,   /* Default: smart per-app X11 clipboard (chat apps -> file URI only; others -> lossless PNG) */
+    COPY_MODE_FILE = 1,   /* Always text/uri-list + x-special/gnome-copied-files only */
+    COPY_MODE_IMAGE = 2   /* Always image/png lossless bytes */
 } CopyMode;
 
 typedef enum {
@@ -229,9 +229,11 @@ void format_size_human(int64_t bytes, char *buf, size_t sz);
 /* clipboard.c */
 void clipboard_init(void);
 void clipboard_cleanup(void);
+bool clipboard_is_chat_app_name(const char *name);
+bool clipboard_copy_smart(cairo_surface_t *surf, const char *filepath, int png_level, int dpi);
+bool clipboard_copy_smart_file(const char *filepath);
 bool clipboard_copy_file(const char *filepath);
 bool clipboard_copy_image(cairo_surface_t *surf, int png_level, int dpi);
-bool clipboard_copy_both(cairo_surface_t *surf, const char *filepath, int png_level, int dpi);
 void clipboard_copy_text(const char *text);
 bool clipboard_export_surface(cairo_surface_t *surf, CopyMode mode, bool upscale_2x,
                               char *out_path, size_t out_sz);

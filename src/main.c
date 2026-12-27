@@ -80,14 +80,11 @@ static void dispatch_cmd(const char *line, int cfd) {
         resp = g_app.cfg.hotkeys_enabled ? "ON\n" : "OFF\n";
     }
     else if (strcmp(cmd, "unclickthrough") == 0) pin_disable_all_clickthrough();
+    else if (strncmp(cmd, "copy ", 5) == 0) resp = clipboard_copy_smart_file(cmd + 5) ? "OK\n" : "ERR\n";
     else if (strncmp(cmd, "copy-file ", 10) == 0) resp = clipboard_copy_file(cmd + 10) ? "OK\n" : "ERR\n";
     else if (strncmp(cmd, "copy-image ", 11) == 0) {
         cairo_surface_t *s = png_load_file(cmd + 11);
         if (s) { resp = clipboard_copy_image(s, g_app.cfg.png_level, 96) ? "OK\n" : "ERR\n"; cairo_surface_destroy(s); }
-        else resp = "ERR\n";
-    } else if (strncmp(cmd, "copy-both ", 10) == 0) {
-        cairo_surface_t *s = png_load_file(cmd + 10);
-        if (s) { resp = clipboard_copy_both(s, cmd + 10, g_app.cfg.png_level, 96) ? "OK\n" : "ERR\n"; cairo_surface_destroy(s); }
         else resp = "ERR\n";
     } else if (strcmp(cmd, "ping") == 0) resp = "PONG\n";
     else if (strcmp(cmd, "quit") == 0) {
@@ -182,16 +179,15 @@ static int run_full_cmd(int argc, char **argv, const char *self_exe, const char 
     config_load(&g_app.cfg);
 
     bool upscale_2x = false, beautify = false;
-    bool copy_file = (g_app.cfg.copy_mode != COPY_MODE_IMAGE);
-    bool copy_img = (g_app.cfg.copy_mode == COPY_MODE_IMAGE);
+    CopyMode out_mode = g_app.cfg.copy_mode;
     const char *out_arg = NULL;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--2x") == 0) upscale_2x = true;
         else if (strcmp(argv[i], "--beautify") == 0) beautify = true;
-        else if (strcmp(argv[i], "--file") == 0) { copy_file = true; copy_img = false; }
-        else if (strcmp(argv[i], "--image") == 0) { copy_img = true; copy_file = false; }
-        else if (strcmp(argv[i], "--both") == 0) { copy_file = true; copy_img = true; }
+        else if (strcmp(argv[i], "--auto") == 0) out_mode = COPY_MODE_AUTO;
+        else if (strcmp(argv[i], "--file") == 0) out_mode = COPY_MODE_FILE;
+        else if (strcmp(argv[i], "--image") == 0) out_mode = COPY_MODE_IMAGE;
         else out_arg = argv[i];
     }
 
@@ -223,14 +219,12 @@ static int run_full_cmd(int argc, char **argv, const char *self_exe, const char 
     const char *ap = realpath(path, absbuf) ? absbuf : path;
     printf("%s (%dx%d, %d DPI, %s)\n", ap, w, h, dpi, rgba ? "RGBA" : "RGB");
 
-    if (copy_file || copy_img) {
-        if (ensure_daemon_running(self_exe, sock_path)) {
-            char cmd[PATH_MAX + 32], reply[64];
-            if (copy_file && copy_img) snprintf(cmd, sizeof(cmd), "copy-both %s", ap);
-            else if (copy_file) snprintf(cmd, sizeof(cmd), "copy-file %s", ap);
-            else snprintf(cmd, sizeof(cmd), "copy-image %s", ap);
-            ipc_send_cmd(sock_path, cmd, reply, sizeof(reply));
-        }
+    if (ensure_daemon_running(self_exe, sock_path)) {
+        char cmd[PATH_MAX + 32], reply[64];
+        if (out_mode == COPY_MODE_AUTO) snprintf(cmd, sizeof(cmd), "copy %s", ap);
+        else if (out_mode == COPY_MODE_FILE) snprintf(cmd, sizeof(cmd), "copy-file %s", ap);
+        else snprintf(cmd, sizeof(cmd), "copy-image %s", ap);
+        ipc_send_cmd(sock_path, cmd, reply, sizeof(reply));
     }
     return 0;
 }
@@ -480,6 +474,27 @@ static int run_self_test(void) {
         fails++;
     }
 
+    /* 9. Smart per-app clipboard chat classifier */
+    static const char *const chat_names[] = {
+        "wechat", "WeChatAppEx", "linuxqq", "QQ", "Feishu", "DingTalk", "wxwork"
+    };
+    static const char *const other_names[] = {
+        "microsoft-edge", "firefox", "gimp", "ghostty", "antigravity-app", "code", "obsidian"
+    };
+    int cls_ok = 0;
+    for (size_t i = 0; i < sizeof(chat_names) / sizeof(chat_names[0]); i++) {
+        if (clipboard_is_chat_app_name(chat_names[i])) cls_ok++;
+    }
+    for (size_t i = 0; i < sizeof(other_names) / sizeof(other_names[0]); i++) {
+        if (!clipboard_is_chat_app_name(other_names[i])) cls_ok++;
+    }
+    if (cls_ok == 14) {
+        printf("[PASS] 9. Smart clipboard app classifier: 14/14 accurate\n");
+    } else {
+        printf("[FAIL] 9. Smart clipboard app classifier (%d/14)\n", cls_ok);
+        fails++;
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -505,11 +520,12 @@ static void print_usage(void) {
         "  sholuna toggle-pins            Show/hide all floating pins\n"
         "  sholuna toggle-hotkeys         Enable/disable native X11 global hotkeys\n"
         "  sholuna unclickthrough         Disable click-through on all pins\n"
-        "  sholuna full [--file|--image|--both] [--2x] [--beautify] [output.png]\n"
-        "  sholuna copy-file <path>       Serve lossless PNG file URI (anti-compression)\n"
-        "  sholuna copy-image <path>      Serve lossless PNG image bytes\n"
+        "  sholuna full [--auto|--file|--image] [--2x] [--beautify] [output.png]\n"
+        "  sholuna copy <path>            Smart lossless copy (chat URI / app PNG)\n"
+        "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
+        "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (8/8)\n"
+        "  sholuna --self-test            Run automated verification suite (9/9)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }
@@ -533,6 +549,12 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "--self-test") == 0) return run_self_test();
     if (strcmp(cmd, "daemon") == 0) return run_daemon();
     if (strcmp(cmd, "full") == 0) return run_full_cmd(argc, argv, self_exe, g_app.socket_path);
+    if (strcmp(cmd, "copy") == 0 && argc >= 3) {
+        char absbuf[PATH_MAX]; const char *ap = realpath(argv[2], absbuf) ? absbuf : argv[2];
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[PATH_MAX + 32], reply[64]; snprintf(msg, sizeof(msg), "copy %s", ap);
+        return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+    }
     if (strcmp(cmd, "copy-file") == 0 && argc >= 3) {
         char absbuf[PATH_MAX]; const char *ap = realpath(argv[2], absbuf) ? absbuf : argv[2];
         if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;

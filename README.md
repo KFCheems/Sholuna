@@ -10,9 +10,9 @@
 
 ## Why `Sholuna`?
 
-- **~230 KB stripped native ELF binary** (`gcc -O2 -s`), **~28 MB idle RSS** — zero Python, zero Electron, zero Qt runtime bloat.
+- **~250 KB stripped native ELF binary** (`gcc -O2 -s`), **~28 MB idle RSS** — zero Python, zero Electron, zero Qt runtime bloat.
 - **Native X11 `XGrabKey` global hotkeys**: Built directly into `sholuna daemon` (no `xbindkeys` required), editable from Preferences → 快捷键 or `~/.config/sholuna/config.ini`.
-- **Solves blurry chat pastes (WeChat / QQ / Feishu)**: In default `COPY_MODE_FILE` mode, the clipboard advertises **only** `text/uri-list` and `x-special/gnome-copied-files` (intentionally omitting `image/png`), forcing Electron/Qt chat apps to paste the **lossless `.png` file** instead of re-encoding an inline bitmap into blurry JPEG.
+- **Single Copy button, smart per-app X11 clipboard (`COPY_MODE_AUTO` + `INCR`)**: Inspects the pasting window's `WM_CLASS` / `_NET_WM_PID` on every `SelectionRequest`. Chat apps that re-compress bitmaps (WeChat / QQ / Feishu / DingTalk / wxwork) automatically receive **only** `text/uri-list` + `x-special/gnome-copied-files` (omitting `image/png`) so they send the **lossless `.png` file**; browsers, editors & other apps receive **bit-exact lossless `image/png`** (with ICCCM `INCR` chunked transfer for large 2× PNGs).
 - **Bit-exact lossless capture**: Direct X11 `MIT-SHM` framebuffer capture encoded with `libpng` (8-bit RGB or un-premultiplied 32-bit RGBA with `sRGB` and `pHYs` DPI metadata).
 
 ---
@@ -77,7 +77,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # Runs 8/8 built-in automated self-tests
+make test       # Runs 9/9 built-in automated self-tests
 make install    # Installs binary, icon & desktop entry to ~/.local
 ```
 
@@ -94,9 +94,10 @@ sholuna daemon
 sholuna snip | snip-copy | delay [sec] | pin | restore-pin | pin-window
 sholuna long | record | ocr | translate | color | ball
 sholuna close-pins | toggle-pins | toggle-hotkeys | unclickthrough | quit
-sholuna full [--file|--image|--both] [--2x] [--beautify] [output.png]
-sholuna copy-file <path>      # Anti-compression file URI only (no image/png)
-sholuna copy-image <path>     # Lossless PNG image bytes
+sholuna full [--auto|--file|--image] [--2x] [--beautify] [output.png]
+sholuna copy <path>           # Smart lossless copy (chat URI / app PNG)
+sholuna copy-file <path>      # Force file URI only
+sholuna copy-image <path>     # Force PNG bytes only
 sholuna --self-test
 ```
 
@@ -131,13 +132,13 @@ Inside floating Pin:
 ```text
 src/
 ├── sholuna.h      # Shared types, config struct, module APIs
-├── main.c         # Unix-socket IPC daemon, CLI & 8-part --self-test suite
+├── main.c         # Unix-socket IPC daemon, CLI & 9-part --self-test suite
 ├── hotkey.c       # Native X11 XGrabKey global hotkey engine (zero xbindkeys)
 ├── theme.c        # Unified dark-frosted GTK3 CSS & draggable quick-capture ball
 ├── config.c       # Atomic INI config loader/saver & capture history manager
 ├── capture.c      # MIT-SHM X11 capture, window rect probing & 5-frame snapshot ring
 ├── png_io.c       # libpng RGB/RGBA encoder, Lanczos-3 2× upscale & Gaussian beautify
-├── clipboard.c    # Anti-compression file URI vs lossless image/png clipboard owner
+├── clipboard.c    # Native X11 smart per-app SelectionRequest + INCR clipboard owner
 ├── qr.c           # Pure-C ISO/IEC 18004 QR decoder (GF(256) Reed-Solomon ECC)
 ├── annotate.c     # 14 non-destructive vector annotations + unified spotlight veil
 ├── ocr.c          # Tesseract LSTM wrapper with 3× small-text upscale & TSV word boxes

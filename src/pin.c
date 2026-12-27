@@ -414,6 +414,15 @@ static void pin_copy_image(PinWin *p) {
     }
 }
 
+static void pin_copy_smart(PinWin *p) {
+    if (g_app.cfg.copy_mode == COPY_MODE_IMAGE) { pin_copy_image(p); return; }
+    if (g_app.cfg.copy_mode == COPY_MODE_FILE) { pin_copy_file(p); return; }
+    pin_ensure_saved_file(p);
+    if (p->saved_path[0] && clipboard_copy_smart_file(p->saved_path)) {
+        sholuna_notify("Sholuna 已复制贴图", "自动适配聊天防压缩 / 网页直贴");
+    }
+}
+
 static void pin_scan_qr(PinWin *p) {
     char qr[1024];
     if (qr_decode_surface(p->surf, qr, sizeof(qr))) {
@@ -710,8 +719,7 @@ static void on_drag_data_received(GtkWidget *w, GdkDragContext *ctx, gint x, gin
 }
 
 static void menu_copy_sel_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_copy_selected_text((PinWin *)d); }
-static void menu_copy_file_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_copy_file((PinWin *)d); }
-static void menu_copy_img_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_copy_image((PinWin *)d); }
+static void menu_copy_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_copy_smart((PinWin *)d); }
 static void menu_save_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_save_dialog((PinWin *)d); }
 static void menu_edit_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_toggle_edit_mode((PinWin *)d); }
 static void menu_ocr_cb(GtkMenuItem *m, gpointer d) {
@@ -767,8 +775,7 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     }
     const struct { const char *lbl; GCallback cb; } items[] = {
-        {"防压缩复制文件 (微信/QQ不糊)", G_CALLBACK(menu_copy_file_cb)},
-        {"复制无损 PNG 图像",             G_CALLBACK(menu_copy_img_cb)},
+        {"复制 (Ctrl+C)",                 G_CALLBACK(menu_copy_cb)},
         {"保存为 PNG... (Ctrl+S)",        G_CALLBACK(menu_save_cb)},
         {NULL, NULL},
         {"原地标注 (Space / E)",          G_CALLBACK(menu_edit_cb)},
@@ -963,8 +970,7 @@ static gboolean on_pin_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     if (ctrl && alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) { pin_copy_image(p); return TRUE; }
     if (ctrl && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
         if (p->sel_start_idx >= 0 && p->sel_end_idx >= 0) pin_copy_selected_text(p);
-        else if (g_app.cfg.copy_mode == COPY_MODE_IMAGE) pin_copy_image(p);
-        else pin_copy_file(p);
+        else pin_copy_smart(p);
         return TRUE;
     }
     if (ctrl && shift && (kv == GDK_KEY_s || kv == GDK_KEY_S)) { pin_quick_save(p); return TRUE; }

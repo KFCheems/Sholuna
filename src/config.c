@@ -62,7 +62,7 @@ void config_init_defaults(PixConfig *cfg) {
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
     snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s/Pictures/Sholuna", home);
-    cfg->copy_mode = COPY_MODE_FILE;
+    cfg->copy_mode = COPY_MODE_AUTO;
     cfg->png_level = 6;
     cfg->auto_save = true;
     cfg->upscale_2x = false;
@@ -138,7 +138,7 @@ bool config_load(PixConfig *cfg) {
             snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s", v);
         } else if (strcmp(k, "copy_mode") == 0) {
             int m = atoi(v);
-            if (m >= COPY_MODE_FILE && m <= COPY_MODE_BOTH) cfg->copy_mode = (CopyMode)m;
+            if (m >= COPY_MODE_AUTO && m <= COPY_MODE_IMAGE) cfg->copy_mode = (CopyMode)m;
         } else if (strcmp(k, "png_level") == 0) {
             int lv = atoi(v);
             cfg->png_level = lv < 0 ? 0 : (lv > 9 ? 9 : lv);

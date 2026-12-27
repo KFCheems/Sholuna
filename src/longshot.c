@@ -415,7 +415,7 @@ static void ls_finish_cb(GtkButton *b, gpointer d) {
     Rect r = g_ls.rect; ls_cleanup();
     if (!out) return;
     if (to_pin) pin_create_from_surface(out, r.x, r.y, NULL);
-    else clipboard_export_surface(out, COPY_MODE_FILE, g_app.cfg.upscale_2x, NULL, 0);
+    else clipboard_export_surface(out, g_app.cfg.copy_mode, g_app.cfg.upscale_2x, NULL, 0);
     cairo_surface_destroy(out);
 }
 
@@ -507,7 +507,7 @@ void longshot_start(Rect r) {
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     g_ls.lbl_info = gtk_label_new("等待滚动...");
     g_ls.btn_auto = gtk_button_new_with_label("自动滚动");
-    GtkWidget *btn_done = gtk_button_new_with_label("完成(无损文件)");
+    GtkWidget *btn_done = gtk_button_new_with_label("完成并复制");
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_done), "sholuna-accent");
     GtkWidget *btn_pin = gtk_button_new_with_label("贴图");
     GtkWidget *btn_cancel = gtk_button_new_with_label("取消");

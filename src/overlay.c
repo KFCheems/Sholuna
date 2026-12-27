@@ -42,8 +42,6 @@ typedef enum {
     BTN_SEP3,
     BTN_PIN,
     BTN_SAVE,
-    BTN_COPY_FILE,
-    BTN_COPY_IMG,
     BTN_DONE,
     BTN_CANCEL,
     BTN_COUNT
@@ -180,9 +178,7 @@ static const struct {
     {BTN_SEP3,        true,   7, NULL},
     {BTN_PIN,         false, 26, "贴图到屏幕 (Tab / Ctrl+T)"},
     {BTN_SAVE,        false, 26, "保存 PNG (Ctrl+S, 快速 Ctrl+Shift+S)"},
-    {BTN_COPY_FILE,   false, 32, "防压缩文件复制 [微信/QQ不糊] (Ctrl+Shift+C)"},
-    {BTN_COPY_IMG,    false, 26, "复制无损 PNG 图像 (Ctrl+Alt+C)"},
-    {BTN_DONE,        false, 28, "完成并按默认模式复制 (Enter / Ctrl+C)"},
+    {BTN_DONE,        false, 28, "复制并完成 (Enter / Ctrl+C)"},
     {BTN_CANCEL,      false, 24, "取消 (Esc / Ctrl+W)"},
 };
 
@@ -460,7 +456,7 @@ static void finish_save_dialog(void) {
         if (chosen && png_save_surface(out, chosen, g_app.cfg.png_level, dpi)) {
             history_add(chosen, cairo_image_surface_get_width(out),
                         cairo_image_surface_get_height(out), 0);
-            clipboard_copy_file(chosen);
+            clipboard_copy_smart_file(chosen);
             sholuna_notify("Sholuna 已保存", chosen);
         }
         g_free(chosen);
@@ -551,7 +547,6 @@ static void draw_tb_icon(cairo_t *cr, ToolbarBtnId id, double cx, double cy, boo
     if (active) cairo_set_source_rgb(cr, 0.13, 0.65, 0.95);
     else if (id == BTN_DONE) cairo_set_source_rgb(cr, 0.22, 0.85, 0.45);
     else if (id == BTN_CANCEL) cairo_set_source_rgb(cr, 0.95, 0.36, 0.36);
-    else if (id == BTN_COPY_FILE) cairo_set_source_rgb(cr, 0.30, 0.88, 0.62);
     else cairo_set_source_rgba(cr, 0.94, 0.95, 0.97, 0.95);
 
     cairo_set_line_width(cr, 1.6);
@@ -651,14 +646,6 @@ static void draw_tb_icon(cairo_t *cr, ToolbarBtnId id, double cx, double cy, boo
             cairo_move_to(cr, cx, cy - 5.5); cairo_line_to(cr, cx, cy + 2.5);
             cairo_move_to(cr, cx - 3.5, cy - 1); cairo_line_to(cr, cx, cy + 2.5); cairo_line_to(cr, cx + 3.5, cy - 1);
             cairo_move_to(cr, cx - 5.5, cy + 5.5); cairo_line_to(cr, cx + 5.5, cy + 5.5); cairo_stroke(cr); break;
-        case BTN_COPY_FILE:
-            cairo_rectangle(cr, cx - 8, cy - 6, 9, 12); cairo_stroke(cr);
-            cairo_select_font_face(cr, "Noto Sans CJK SC", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-            cairo_set_font_size(cr, 7.5); cairo_move_to(cr, cx + 2.5, cy + 3); cairo_show_text(cr, "文"); break;
-        case BTN_COPY_IMG:
-            cairo_rectangle(cr, cx - 6, cy - 5, 12, 10); cairo_stroke(cr);
-            cairo_move_to(cr, cx - 4.5, cy + 3); cairo_line_to(cr, cx - 1, cy - 1);
-            cairo_line_to(cr, cx + 2, cy + 1.5); cairo_line_to(cr, cx + 4.5, cy - 2); cairo_stroke(cr); break;
         case BTN_DONE:
             cairo_set_line_width(cr, 2.2); cairo_move_to(cr, cx - 5.5, cy + 0.5);
             cairo_line_to(cr, cx - 1.5, cy + 4.5); cairo_line_to(cr, cx + 6, cy - 4); cairo_stroke(cr); break;
@@ -1058,8 +1045,6 @@ static bool handle_toolbar_click(int mx, int my) {
                     case BTN_2X:          g_ov.upscale_2x = !g_ov.upscale_2x; break;
                     case BTN_PIN:         finish_pin(); return true;
                     case BTN_SAVE:        finish_save_dialog(); return true;
-                    case BTN_COPY_FILE:   finish_export(COPY_MODE_FILE); return true;
-                    case BTN_COPY_IMG:    finish_export(COPY_MODE_IMAGE); return true;
                     case BTN_DONE:        finish_export(g_app.cfg.copy_mode); return true;
                     case BTN_CANCEL:      close_overlay(); return true;
                     default: break;

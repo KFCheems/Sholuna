@@ -65,13 +65,11 @@ static void on_copy_mode_toggled(GtkCheckMenuItem *mi, gpointer d) {
 }
 
 static void on_hist_pin(GtkMenuItem *m, gpointer d) { (void)m; pin_create_from_file((const char *)d); }
-static void on_hist_copy_file(GtkMenuItem *m, gpointer d) {
+static void on_hist_copy(GtkMenuItem *m, gpointer d) {
     (void)m;
-    if (clipboard_copy_file((const char *)d)) sholuna_notify("Sholuna 防压缩复制", "已复制历史原图文件 — 微信/QQ 粘贴不糊");
-}
-static void on_hist_copy_img(GtkMenuItem *m, gpointer d) {
-    (void)m; cairo_surface_t *s = png_load_file((const char *)d);
-    if (s) { clipboard_copy_image(s, g_app.cfg.png_level, 96); cairo_surface_destroy(s); sholuna_notify("Sholuna 无损复制", "已复制历史无损 PNG 图像"); }
+    if (clipboard_copy_smart_file((const char *)d)) {
+        sholuna_notify("Sholuna 已复制原图", "自动适配聊天防压缩 / 网页直贴");
+    }
 }
 
 static void add_hk_menu_item(GtkWidget *menu, const char *name, const char *hk, GCallback cb) {
@@ -120,9 +118,9 @@ void tray_rebuild_menu(void) {
     GtkWidget *mode_sub = gtk_menu_new();
     GSList *grp = NULL;
     const char *mode_labels[3] = {
-        "无损文件模式 [微信/QQ防压缩]",
-        "无损 PNG 图像",
-        "双模式 (文件 + PNG)"
+        "智能无损 [推荐：聊天防压缩 / 网页直贴]",
+        "仅无损文件模式",
+        "仅无损 PNG 图像"
     };
     for (int i = 0; i < 3; i++) {
         GtkWidget *ri = gtk_radio_menu_item_new_with_label(grp, mode_labels[i]);
@@ -150,14 +148,11 @@ void tray_rebuild_menu(void) {
             GtkWidget *item = gtk_menu_item_new_with_label(lbl);
             GtkWidget *isub = gtk_menu_new();
             GtkWidget *a_pin = gtk_menu_item_new_with_label("贴图到屏幕");
-            GtkWidget *a_file = gtk_menu_item_new_with_label("防压缩复制文件 (微信/QQ)");
-            GtkWidget *a_img = gtk_menu_item_new_with_label("复制无损 PNG 图像");
+            GtkWidget *a_copy = gtk_menu_item_new_with_label("复制原图");
             g_signal_connect(a_pin, "activate", G_CALLBACK(on_hist_pin), hi->path);
-            g_signal_connect(a_file, "activate", G_CALLBACK(on_hist_copy_file), hi->path);
-            g_signal_connect(a_img, "activate", G_CALLBACK(on_hist_copy_img), hi->path);
+            g_signal_connect(a_copy, "activate", G_CALLBACK(on_hist_copy), hi->path);
             gtk_menu_shell_append(GTK_MENU_SHELL(isub), a_pin);
-            gtk_menu_shell_append(GTK_MENU_SHELL(isub), a_file);
-            gtk_menu_shell_append(GTK_MENU_SHELL(isub), a_img);
+            gtk_menu_shell_append(GTK_MENU_SHELL(isub), a_copy);
             gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), isub);
             gtk_menu_shell_append(GTK_MENU_SHELL(hist_sub), item);
         }
@@ -262,7 +257,7 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 2.1 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 2.2 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 700, 500);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
@@ -290,9 +285,9 @@ void tray_show_preferences(void) {
     add_row(p1, "默认保存目录:", dbox);
 
     ui.c_mode = gtk_combo_box_text_new();
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "无损文件模式 [微信/QQ防压缩]");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "无损 PNG 图像");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "双模式 (文件 + PNG)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "智能无损 [推荐：聊天防压缩 / 网页直贴]");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "仅无损文件模式");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "仅无损 PNG 图像");
     gtk_combo_box_set_active(GTK_COMBO_BOX(ui.c_mode), (gint)g_app.cfg.copy_mode);
     add_row(p1, "默认复制模式:", ui.c_mode);
 
@@ -503,7 +498,7 @@ void tray_show_preferences(void) {
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 2.1", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 2.2", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -514,7 +509,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 2.1 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 2.2 高清无损截图贴图");
     tray_rebuild_menu();
 }
 
