@@ -915,34 +915,126 @@ static bool decode_ean13_scanline(const uint8_t *line, int len, char *out, size_
     return false;
 }
 
+static bool decode_code39_scanline(const uint8_t *line, int len, char *out, size_t out_sz) {
+    /* Standard Code 39: 44 chars, 9 elements per char (BWBWBWBWB), 3 wide + 6 narrow.
+     * Bit order MSB->LSB across the 9 elements (1 = wide, 0 = narrow). */
+    static const struct { char ch; uint16_t mask; } C39[44] = {
+        {'0', 0x034}, {'1', 0x121}, {'2', 0x061}, {'3', 0x160}, {'4', 0x031},
+        {'5', 0x130}, {'6', 0x070}, {'7', 0x025}, {'8', 0x124}, {'9', 0x064},
+        {'A', 0x109}, {'B', 0x049}, {'C', 0x148}, {'D', 0x019}, {'E', 0x118},
+        {'F', 0x058}, {'G', 0x00D}, {'H', 0x10C}, {'I', 0x04C}, {'J', 0x01C},
+        {'K', 0x103}, {'L', 0x043}, {'M', 0x142}, {'N', 0x013}, {'O', 0x112},
+        {'P', 0x052}, {'Q', 0x007}, {'R', 0x106}, {'S', 0x046}, {'T', 0x016},
+        {'U', 0x181}, {'V', 0x0C1}, {'W', 0x1C0}, {'X', 0x091}, {'Y', 0x190},
+        {'Z', 0x0D0}, {'-', 0x085}, {'.', 0x184}, {' ', 0x0C4}, {'$', 0x0A8},
+        {'/', 0x0A2}, {'+', 0x08A}, {'%', 0x02A}, {'*', 0x094}
+    };
+    int runs[512], nr = 0, x = 0;
+    while (x < len && !line[x]) x++;
+    while (x < len && nr < 512) {
+        uint8_t v = line[x]; int c = 0;
+        while (x < len && line[x] == v) { c++; x++; }
+        runs[nr++] = c;
+    }
+    if (nr < 29) return false;
+    for (int s = 0; s + 29 <= nr; s += 2) {
+        char buf[128]; size_t op = 0;
+        int pos = s; bool started = false, stopped = false;
+        while (pos + 9 <= nr && op + 1 < sizeof(buf)) {
+            int tmp[9];
+            for (int k = 0; k < 9; k++) tmp[k] = runs[pos + k];
+            for (int i = 0; i < 8; i++)
+                for (int j = i + 1; j < 9; j++)
+                    if (tmp[j] < tmp[i]) { int t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t; }
+            int narrow_max = tmp[5], wide_min = tmp[6];
+            if (wide_min <= narrow_max) break;
+            if (wide_min < (narrow_max * 13) / 10) break;
+            double thr = 0.5 * (narrow_max + wide_min);
+            uint16_t mask = 0; int nw = 0;
+            for (int k = 0; k < 9; k++) {
+                mask = (uint16_t)(mask << 1);
+                if (runs[pos + k] > thr) { mask |= 1u; nw++; }
+            }
+            if (nw != 3) break;
+            char ch = 0;
+            for (int q = 0; q < 44; q++) if (C39[q].mask == mask) { ch = C39[q].ch; break; }
+            if (!ch) break;
+            if (!started) {
+                if (ch != '*') break;
+                started = true;
+            } else if (ch == '*') {
+                stopped = true;
+                break;
+            } else {
+                buf[op++] = ch;
+            }
+            pos += 10; /* 9 elements + 1 inter-character narrow space */
+        }
+        if (started && stopped && op >= 1) {
+            buf[op] = '\0';
+            snprintf(out, out_sz, "%s", buf);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool try_barcode_line(uint8_t *line, int len, char *out, size_t out_sz) {
+    uint32_t mn = 255, mx = 0;
+    for (int i = 0; i < len; i++) {
+        if (line[i] < mn) mn = line[i];
+        if (line[i] > mx) mx = line[i];
+    }
+    if (mx - mn < 32) return false;
+    uint8_t thr = (uint8_t)((mn + mx) / 2);
+    for (int i = 0; i < len; i++) line[i] = (line[i] < thr) ? 1 : 0;
+    if (decode_c128_scanline(line, len, out, out_sz)) return true;
+    if (decode_ean13_scanline(line, len, out, out_sz)) return true;
+    if (decode_code39_scanline(line, len, out, out_sz)) return true;
+    /* Try reversed direction (180° / 270°) */
+    for (int i = 0, j = len - 1; i < j; i++, j--) { uint8_t t = line[i]; line[i] = line[j]; line[j] = t; }
+    if (decode_c128_scanline(line, len, out, out_sz)) return true;
+    if (decode_ean13_scanline(line, len, out, out_sz)) return true;
+    if (decode_code39_scanline(line, len, out, out_sz)) return true;
+    return false;
+}
+
 bool barcode_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz) {
     if (!surf || !out || out_sz == 0) return false;
     out[0] = '\0';
     cairo_surface_flush(surf);
     int w = cairo_image_surface_get_width(surf), h = cairo_image_surface_get_height(surf);
-    if (w < 40 || h < 12) return false;
+    if (w < 40 && h < 40) return false;
+    if (w < 12 || h < 12) return false;
     const uint8_t *d = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
-    uint8_t *line = malloc((size_t)w);
+    int mlen = w > h ? w : h;
+    uint8_t *line = malloc((size_t)mlen);
     if (!line) return false;
 
     bool found = false;
-    for (int f = 1; f <= 7 && !found; f++) {
-        int y = (h * f) / 8;
-        const uint32_t *row = (const uint32_t *)(d + (size_t)y * (size_t)stride);
-        uint32_t mn = 255, mx = 0;
-        for (int x = 0; x < w; x++) {
-            uint32_t px = row[x];
-            uint32_t l = (((px >> 16) & 0xFF) * 77 + ((px >> 8) & 0xFF) * 150 + (px & 0xFF) * 29) >> 8;
-            if (l < mn) mn = l;
-            if (l > mx) mx = l;
-            line[x] = (uint8_t)l;
+    /* Horizontal scanlines (0° and 180°) */
+    if (w >= 40) {
+        for (int f = 1; f <= 7 && !found; f++) {
+            int y = (h * f) / 8;
+            const uint32_t *row = (const uint32_t *)(d + (size_t)y * (size_t)stride);
+            for (int x = 0; x < w; x++) {
+                uint32_t px = row[x];
+                line[x] = (uint8_t)((((px >> 16) & 0xFF) * 77 + ((px >> 8) & 0xFF) * 150 + (px & 0xFF) * 29) >> 8);
+            }
+            if (try_barcode_line(line, w, out, out_sz)) found = true;
         }
-        if (mx - mn < 32) continue;
-        uint8_t thr = (uint8_t)((mn + mx) / 2);
-        for (int x = 0; x < w; x++) line[x] = (line[x] < thr) ? 1 : 0;
-        if (decode_c128_scanline(line, w, out, out_sz)) found = true;
-        else if (decode_ean13_scanline(line, w, out, out_sz)) found = true;
+    }
+    /* Vertical scanlines (90° and 270°) */
+    if (!found && h >= 40) {
+        for (int f = 1; f <= 7 && !found; f++) {
+            int x = (w * f) / 8;
+            for (int y = 0; y < h; y++) {
+                uint32_t px = *(const uint32_t *)(d + (size_t)y * (size_t)stride + (size_t)x * 4u);
+                line[y] = (uint8_t)((((px >> 16) & 0xFF) * 77 + ((px >> 8) & 0xFF) * 150 + (px & 0xFF) * 29) >> 8);
+            }
+            if (try_barcode_line(line, h, out, out_sz)) found = true;
+        }
     }
     free(line);
     return found;

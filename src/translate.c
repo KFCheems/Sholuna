@@ -136,14 +136,18 @@ static char *call_ai_translate(const char *src_text, char **out_err) {
     g_string_append(body, "}]}");
 
     char tmpl[] = "/tmp/sholuna-tr-XXXXXX.json";
-    int fd = mkstemp(tmpl);
+    int fd = mkstemps(tmpl, 5);
     if (fd < 0) {
         g_string_free(body, TRUE);
         *out_err = strdup("无法创建临时请求文件");
         return NULL;
     }
-    ssize_t wr = write(fd, body->str, body->len);
-    (void)wr;
+    size_t off = 0;
+    while (off < body->len) {
+        ssize_t wr = write(fd, body->str + off, body->len - off);
+        if (wr <= 0) break;
+        off += (size_t)wr;
+    }
     close(fd);
     g_string_free(body, TRUE);
 

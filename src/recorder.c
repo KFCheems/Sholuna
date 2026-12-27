@@ -35,6 +35,11 @@ typedef struct {
     GtkWidget *chk_sys;
     GtkWidget *chk_mic;
     GtkWidget *chk_cam;
+    GtkWidget *chk_mouse;
+    GtkWidget *combo_cd;
+    GtkWidget *cd_win;
+    guint cd_timer;
+    int cd_rem;
     GtkWidget *btn_draw;
     GtkWidget *btn_pause;
     GtkWidget *lbl_time;
@@ -107,6 +112,30 @@ static bool probe_webcam_device(char *out, size_t sz) {
         if (stat(p, &st) == 0) { snprintf(out, sz, "%s", p); return true; }
     }
     return false;
+}
+
+int recorder_list_audio_sources(bool monitors, char out[][192], int max_n) {
+    if (!out || max_n <= 0) return 0;
+    char *argv[] = { "/usr/bin/pactl", "list", "short", "sources", NULL };
+    gchar *buf = NULL; gint status = 0; GError *err = NULL;
+    gboolean ok = g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+                               NULL, NULL, &buf, NULL, &status, &err);
+    if (err) g_error_free(err);
+    if (!ok || status != 0 || !buf) { g_free(buf); return 0; }
+    int count = 0;
+    char *sp = NULL;
+    for (char *ln = strtok_r(buf, "\n", &sp); ln && count < max_n; ln = strtok_r(NULL, "\n", &sp)) {
+        char *t1 = strchr(ln, '\t'); if (!t1) continue;
+        char *name = t1 + 1;
+        char *t2 = strchr(name, '\t'); if (t2) *t2 = '\0';
+        size_t nl = strlen(name);
+        bool is_mon = (nl > 8 && strcmp(name + nl - 8, ".monitor") == 0);
+        if (is_mon == monitors && nl > 0) {
+            snprintf(out[count++], 192, "%s", name);
+        }
+    }
+    g_free(buf);
+    return count;
 }
 
 static void rec_apply_fx_input_mode(void) {
@@ -311,7 +340,19 @@ static void rec_fx_start(void) {
     g_rec.fx_anim_timer = g_timeout_add(30, on_fx_anim, NULL);
 }
 
+static void rec_stop_countdown(void) {
+    if (g_rec.cd_timer) { g_source_remove(g_rec.cd_timer); g_rec.cd_timer = 0; }
+    if (g_rec.cd_win) {
+        GdkWindow *gw = gtk_widget_get_window(g_rec.cd_win);
+        if (gw) app_unregister_own_window(GDK_WINDOW_XID(gw));
+        gtk_widget_destroy(g_rec.cd_win);
+        g_rec.cd_win = NULL;
+    }
+    g_rec.cd_rem = 0;
+}
+
 static void rec_cleanup_ui(void) {
+    rec_stop_countdown();
     rec_fx_stop();
     if (g_rec.timer_id) { g_source_remove(g_rec.timer_id); g_rec.timer_id = 0; }
     GtkWidget *ws[] = { g_rec.border_win, g_rec.hud_win };
@@ -659,16 +700,32 @@ static bool rec_spawn_segment(void) {
     snprintf(size_arg, sizeof(size_arg), "%dx%d", g_rec.rect.w, g_rec.rect.h);
     snprintf(in_arg, sizeof(in_arg), "%s+%d,%d", disp, g_rec.rect.x, g_rec.rect.y);
 
-    bool use_sys = g_app.cfg.rec_sys_audio && probe_pactl_line("get-default-sink", sys_src, sizeof(sys_src) - 10);
-    if (use_sys) strcat(sys_src, ".monitor");
-    bool use_mic = g_app.cfg.rec_mic_audio && probe_pactl_line("get-default-source", mic_src, sizeof(mic_src));
+    bool use_sys = false, use_mic = false;
+    if (g_app.cfg.rec_sys_audio) {
+        if (g_app.cfg.rec_sys_dev[0] && strcmp(g_app.cfg.rec_sys_dev, "auto") != 0) {
+            snprintf(sys_src, sizeof(sys_src), "%s", g_app.cfg.rec_sys_dev);
+            use_sys = true;
+        } else if (probe_pactl_line("get-default-sink", sys_src, sizeof(sys_src) - 10)) {
+            strcat(sys_src, ".monitor");
+            use_sys = true;
+        }
+    }
+    if (g_app.cfg.rec_mic_audio) {
+        if (g_app.cfg.rec_mic_dev[0] && strcmp(g_app.cfg.rec_mic_dev, "auto") != 0) {
+            snprintf(mic_src, sizeof(mic_src), "%s", g_app.cfg.rec_mic_dev);
+            use_mic = true;
+        } else if (probe_pactl_line("get-default-source", mic_src, sizeof(mic_src))) {
+            use_mic = true;
+        }
+    }
     bool use_cam = g_app.cfg.rec_webcam && g_rec.webcam_dev[0];
     g_rec.has_audio_track = (use_sys || use_mic);
 
-    char *argv[48]; int n = 0;
+    char *argv[52]; int n = 0;
     argv[n++] = "/usr/bin/ffmpeg";
     argv[n++] = "-y"; argv[n++] = "-hide_banner"; argv[n++] = "-loglevel"; argv[n++] = "error";
     argv[n++] = "-f"; argv[n++] = "x11grab";
+    argv[n++] = "-draw_mouse"; argv[n++] = g_app.cfg.rec_draw_mouse ? "1" : "0";
     argv[n++] = "-framerate"; argv[n++] = fps_arg;
     argv[n++] = "-video_size"; argv[n++] = size_arg;
     argv[n++] = "-i"; argv[n++] = in_arg;
@@ -729,6 +786,57 @@ static bool rec_spawn_segment(void) {
     return true;
 }
 
+static gboolean rec_cd_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
+    (void)d;
+    int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0); cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    double rad = 24.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, ww - rad, rad, rad, -M_PI * 0.5, 0);
+    cairo_arc(cr, ww - rad, wh - rad, rad, 0, M_PI * 0.5);
+    cairo_arc(cr, rad, wh - rad, rad, M_PI * 0.5, M_PI);
+    cairo_arc(cr, rad, rad, rad, M_PI, M_PI * 1.5);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, 0.08, 0.10, 0.14, 0.86); cairo_fill(cr);
+    char txt[16]; snprintf(txt, sizeof(txt), "%d", g_rec.cd_rem);
+    cairo_set_source_rgb(cr, 0.96, 0.97, 0.99);
+    cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+    cairo_set_font_size(cr, 56);
+    cairo_text_extents_t te; cairo_text_extents(cr, txt, &te);
+    cairo_move_to(cr, (ww - te.width) * 0.5 - te.x_bearing, (wh - te.height) * 0.5 - te.y_bearing);
+    cairo_show_text(cr, txt);
+    return TRUE;
+}
+
+static void rec_start_now(void) {
+    g_rec.seg_count = 0;
+    g_rec.paused = false; g_rec.cancelled = false; g_rec.elapsed_sec = 0;
+    if (!rec_spawn_segment()) return;
+    g_rec.recording = true;
+    rec_fx_start();
+    g_rec.timer_id = g_timeout_add(1000, rec_tick_cb, NULL);
+    gtk_button_set_label(GTK_BUTTON(g_rec.btn_rec), "停止");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_rec.btn_rec), "sholuna-danger");
+    gtk_widget_set_sensitive(g_rec.btn_rec, TRUE);
+    gtk_widget_set_sensitive(g_rec.btn_pause, TRUE);
+    gtk_widget_set_sensitive(g_rec.btn_draw, TRUE);
+}
+
+static gboolean rec_cd_tick_cb(gpointer d) {
+    (void)d;
+    if (!g_rec.cd_win) { g_rec.cd_timer = 0; return G_SOURCE_REMOVE; }
+    g_rec.cd_rem--;
+    if (g_rec.cd_rem <= 0) {
+        rec_stop_countdown();
+        rec_start_now();
+        return G_SOURCE_REMOVE;
+    }
+    gtk_widget_queue_draw(g_rec.cd_win);
+    return G_SOURCE_CONTINUE;
+}
+
 static void rec_begin(void) {
     config_ensure_dirs(&g_app.cfg);
     int fi = gtk_combo_box_get_active(GTK_COMBO_BOX(g_rec.combo_fmt));
@@ -743,25 +851,46 @@ static void rec_begin(void) {
     g_app.cfg.rec_keymouse_fx = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_rec.chk_fx));
     g_app.cfg.rec_sys_audio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_rec.chk_sys));
     g_app.cfg.rec_mic_audio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_rec.chk_mic));
+    g_app.cfg.rec_draw_mouse = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_rec.chk_mouse));
+    int cdi = gtk_combo_box_get_active(GTK_COMBO_BOX(g_rec.combo_cd));
+    g_app.cfg.rec_countdown = (cdi == 1) ? 3 : ((cdi == 2) ? 5 : 0);
     if (g_rec.webcam_dev[0])
         g_app.cfg.rec_webcam = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_rec.chk_cam));
     config_save(&g_app.cfg);
 
-    g_rec.seg_count = 0;
-    g_rec.paused = false; g_rec.cancelled = false; g_rec.elapsed_sec = 0;
-    if (!rec_spawn_segment()) return;
-    g_rec.recording = true;
-    rec_fx_start();
-    g_rec.timer_id = g_timeout_add(1000, rec_tick_cb, NULL);
-    gtk_button_set_label(GTK_BUTTON(g_rec.btn_rec), "停止");
-    gtk_style_context_add_class(gtk_widget_get_style_context(g_rec.btn_rec), "sholuna-danger");
-    gtk_widget_set_sensitive(g_rec.btn_pause, TRUE);
-    gtk_widget_set_sensitive(g_rec.btn_draw, TRUE);
     gtk_widget_set_sensitive(g_rec.combo_fmt, FALSE);
     gtk_widget_set_sensitive(g_rec.combo_fps, FALSE);
     gtk_widget_set_sensitive(g_rec.chk_sys, FALSE);
     gtk_widget_set_sensitive(g_rec.chk_mic, FALSE);
     gtk_widget_set_sensitive(g_rec.chk_cam, FALSE);
+    gtk_widget_set_sensitive(g_rec.chk_mouse, FALSE);
+    gtk_widget_set_sensitive(g_rec.combo_cd, FALSE);
+
+    if (g_app.cfg.rec_countdown > 0) {
+        g_rec.cd_rem = g_app.cfg.rec_countdown;
+        gtk_widget_set_sensitive(g_rec.btn_rec, FALSE);
+        GtkWidget *cw = gtk_window_new(GTK_WINDOW_POPUP);
+        gtk_widget_set_app_paintable(cw, TRUE);
+        GdkVisual *vis = gdk_screen_get_rgba_visual(gtk_widget_get_screen(cw));
+        if (vis) gtk_widget_set_visual(cw, vis);
+        gtk_window_set_default_size(GTK_WINDOW(cw), 120, 120);
+        gtk_window_move(GTK_WINDOW(cw), g_rec.rect.x + (g_rec.rect.w - 120) / 2,
+                        g_rec.rect.y + (g_rec.rect.h - 120) / 2);
+        g_signal_connect(cw, "draw", G_CALLBACK(rec_cd_draw), NULL);
+        gtk_widget_show_all(cw);
+        GdkWindow *cgw = gtk_widget_get_window(cw);
+        if (cgw) {
+            cairo_region_t *empty = cairo_region_create();
+            gtk_widget_input_shape_combine_region(cw, empty);
+            gdk_window_input_shape_combine_region(cgw, empty, 0, 0);
+            cairo_region_destroy(empty);
+            app_register_own_window(GDK_WINDOW_XID(cgw));
+        }
+        g_rec.cd_win = cw;
+        g_rec.cd_timer = g_timeout_add(1000, rec_cd_tick_cb, NULL);
+        return;
+    }
+    rec_start_now();
 }
 
 void recorder_stop_if_active(void) {
@@ -897,6 +1026,14 @@ void recorder_start(Rect r) {
 
     g_rec.chk_fx = gtk_check_button_new_with_label("键鼠");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_rec.chk_fx), g_app.cfg.rec_keymouse_fx);
+    g_rec.chk_mouse = gtk_check_button_new_with_label("指针");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_rec.chk_mouse), g_app.cfg.rec_draw_mouse);
+    g_rec.combo_cd = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_rec.combo_cd), "0s");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_rec.combo_cd), "3s");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_rec.combo_cd), "5s");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(g_rec.combo_cd),
+                             g_app.cfg.rec_countdown == 3 ? 1 : (g_app.cfg.rec_countdown == 5 ? 2 : 0));
     g_rec.chk_sys = gtk_check_button_new_with_label("系统音");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_rec.chk_sys), g_app.cfg.rec_sys_audio);
     g_rec.chk_mic = gtk_check_button_new_with_label("麦克风");
@@ -925,6 +1062,8 @@ void recorder_start(Rect r) {
     gtk_box_pack_start(GTK_BOX(box), g_rec.combo_fmt, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.combo_fps, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_fx, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), g_rec.chk_mouse, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), g_rec.combo_cd, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_sys, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_mic, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_rec.chk_cam, FALSE, FALSE, 0);

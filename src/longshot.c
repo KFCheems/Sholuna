@@ -803,6 +803,7 @@ typedef struct {
     guint poll_timer;
     guint scroll_timer;
     bool auto_scrolling;
+    int preview_w;
     int preview_h;
     int preview_max_h;
     int preview_x;
@@ -814,26 +815,59 @@ static LongShotState g_ls;
 
 static void ls_fit_preview(void) {
     if (!g_ls.preview_win || !g_ls.preview_area || g_ls.st.w <= 0) return;
-    int pw = 120;
-    int total_h = g_ls.st.h + (g_ls.st.static_locked ? g_ls.st.bot_static : 0);
-    if (total_h < 1) total_h = g_ls.rect.h;
-    double scale = (double)(pw - 8) / (double)g_ls.st.w;
-    int want_h = (int)(total_h * scale + 0.5) + 8;
-    if (want_h < 80) want_h = 80;
-    if (want_h > g_ls.preview_max_h) want_h = g_ls.preview_max_h;
-    if (want_h != g_ls.preview_h) {
-        g_ls.preview_h = want_h;
-        gtk_widget_set_size_request(g_ls.preview_area, pw, want_h);
-        gtk_window_resize(GTK_WINDOW(g_ls.preview_win), pw, want_h);
-        Display *dpy = capture_xdisplay();
-        int sh = dpy ? DisplayHeight(dpy, DefaultScreen(dpy)) : 1080;
-        int py = g_ls.rect.y;
-        if (py + want_h > sh - 6) py = sh - want_h - 6;
-        if (py < 6) py = 6;
-        if (py != g_ls.preview_y) {
-            g_ls.preview_y = py;
-            gtk_window_move(GTK_WINDOW(g_ls.preview_win), g_ls.preview_x, py);
+    Display *dpy = capture_xdisplay();
+    int sw = dpy ? DisplayWidth(dpy, DefaultScreen(dpy)) : 1920;
+    int sh = dpy ? DisplayHeight(dpy, DefaultScreen(dpy)) : 1080;
+    int total_e = g_ls.st.h + (g_ls.st.static_locked ? g_ls.st.bot_static : 0);
+    if (total_e < 1) total_e = g_ls.st.horizontal ? g_ls.rect.w : g_ls.rect.h;
+
+    int want_w = 120, want_h = 80, want_x = g_ls.preview_x, want_y = g_ls.preview_y;
+    if (g_ls.st.horizontal) {
+        int orig_h = g_ls.st.w > 0 ? g_ls.st.w : 1;
+        want_h = (int)(orig_h * 0.30) + 8;
+        if (want_h < 68) want_h = 68;
+        if (want_h > 120) want_h = 120;
+        double scale = (double)(want_h - 8) / (double)orig_h;
+        want_w = (int)(total_e * scale + 0.5) + 8;
+        int max_w = sw - 24; if (max_w > 460) max_w = 460;
+        if (want_w < 140) want_w = 140;
+        if (want_w > max_w) want_w = max_w;
+        want_x = g_ls.rect.x;
+        if (want_x + want_w > sw - 6) want_x = sw - want_w - 6;
+        if (want_x < 6) want_x = 6;
+        if (g_ls.rect.y - want_h - 12 >= 6) {
+            want_y = g_ls.rect.y - want_h - 12;
+        } else if (g_ls.rect.y + g_ls.rect.h + 56 + want_h <= sh - 6) {
+            want_y = g_ls.rect.y + g_ls.rect.h + 54;
+        } else if (g_ls.rect.x + g_ls.rect.w + 14 + want_w <= sw - 6) {
+            want_x = g_ls.rect.x + g_ls.rect.w + 14;
+            want_y = g_ls.rect.y < 6 ? 6 : g_ls.rect.y;
+        } else {
+            want_y = 6;
         }
+    } else {
+        want_w = 120;
+        double scale = (double)(want_w - 8) / (double)g_ls.st.w;
+        want_h = (int)(total_e * scale + 0.5) + 8;
+        if (want_h < 80) want_h = 80;
+        if (want_h > g_ls.preview_max_h) want_h = g_ls.preview_max_h;
+        if (g_ls.rect.x + g_ls.rect.w + want_w + 14 <= sw) want_x = g_ls.rect.x + g_ls.rect.w + 14;
+        else if (g_ls.rect.x >= want_w + 14) want_x = g_ls.rect.x - want_w - 14;
+        want_y = g_ls.rect.y;
+        if (want_y + want_h > sh - 6) want_y = sh - want_h - 6;
+        if (want_y < 6) want_y = 6;
+    }
+
+    if (want_w != g_ls.preview_w || want_h != g_ls.preview_h) {
+        g_ls.preview_w = want_w;
+        g_ls.preview_h = want_h;
+        gtk_widget_set_size_request(g_ls.preview_area, want_w, want_h);
+        gtk_window_resize(GTK_WINDOW(g_ls.preview_win), want_w, want_h);
+    }
+    if (want_x != g_ls.preview_x || want_y != g_ls.preview_y) {
+        g_ls.preview_x = want_x;
+        g_ls.preview_y = want_y;
+        gtk_window_move(GTK_WINDOW(g_ls.preview_win), want_x, want_y);
     }
 }
 
@@ -880,14 +914,22 @@ static gboolean ls_preview_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
     cairo_surface_t *full = stitcher_finalize_surface(&g_ls.st);
     if (!full) return TRUE;
     int fw = cairo_image_surface_get_width(full), fh = cairo_image_surface_get_height(full);
-    double scale = (double)(ww - 8) / fw;
-    double drawn_h = fh * scale;
     cairo_save(cr);
     cairo_rectangle(cr, 4, 4, ww - 8, wh - 8);
     cairo_clip(cr);
-    double oy = drawn_h > (wh - 8) ? (wh - 4 - drawn_h) : 4.0;
-    cairo_translate(cr, 4.0, oy);
-    cairo_scale(cr, scale, scale);
+    if (g_ls.st.horizontal) {
+        double scale = (double)(wh - 8) / (double)(fh > 0 ? fh : 1);
+        double drawn_w = fw * scale;
+        double ox = drawn_w > (ww - 8) ? (ww - 4 - drawn_w) : 4.0;
+        cairo_translate(cr, ox, 4.0);
+        cairo_scale(cr, scale, scale);
+    } else {
+        double scale = (double)(ww - 8) / (double)(fw > 0 ? fw : 1);
+        double drawn_h = fh * scale;
+        double oy = drawn_h > (wh - 8) ? (wh - 4 - drawn_h) : 4.0;
+        cairo_translate(cr, 4.0, oy);
+        cairo_scale(cr, scale, scale);
+    }
     cairo_set_source_surface(cr, full, 0, 0);
     cairo_paint(cr);
     cairo_restore(cr);
@@ -1120,6 +1162,7 @@ static void ls_toggle_dir_cb(GtkButton *b, gpointer d) {
     stitcher_free(&g_ls.st);
     stitcher_init_ex(&g_ls.st, g_ls.rect.w, g_ls.rect.h, 32000, horiz);
     gtk_button_set_label(b, horiz ? "横向" : "纵向");
+    ls_fit_preview();
     ls_capture_step();
 }
 
@@ -1212,6 +1255,7 @@ void longshot_start(Rect r) {
         if (py < 6) py = 6;
         g_ls.preview_x = px;
         g_ls.preview_y = py;
+        g_ls.preview_w = pw;
         g_ls.preview_h = ph;
         g_ls.preview_max_h = max_ph;
         GtkWidget *prw = gtk_window_new(GTK_WINDOW_POPUP);

@@ -195,6 +195,18 @@ static void on_gal_destroy(GtkWidget *w, gpointer d) {
     memset(&g_gal, 0, sizeof(g_gal));
 }
 
+static gboolean on_gal_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
+    (void)d;
+    if (ev->keyval == GDK_KEY_Escape) { gtk_widget_destroy(w); return TRUE; }
+    return FALSE;
+}
+
+static gboolean on_gal_delete(GtkWidget *w, GdkEvent *ev, gpointer d) {
+    (void)ev; (void)d;
+    gtk_widget_destroy(w);
+    return TRUE;
+}
+
 void gallery_show_window(void) {
     if (g_gal.win) {
         gal_populate_history();
@@ -210,6 +222,8 @@ void gallery_show_window(void) {
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
     g_signal_connect(win, "destroy", G_CALLBACK(on_gal_destroy), NULL);
+    g_signal_connect(win, "key-press-event", G_CALLBACK(on_gal_key), NULL);
+    g_signal_connect(win, "delete-event", G_CALLBACK(on_gal_delete), NULL);
     g_gal.win = win;
 
     GtkWidget *nb = gtk_notebook_new();

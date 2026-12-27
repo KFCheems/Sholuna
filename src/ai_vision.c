@@ -93,13 +93,18 @@ char *ai_vision_chat_surface_sync(cairo_surface_t *surf, const char *prompt, cha
     g_free(b64);
 
     char tmpl[] = "/tmp/sholuna-vis-XXXXXX.json";
-    int fd = mkstemp(tmpl);
+    int fd = mkstemps(tmpl, 5);
     if (fd < 0) {
         g_string_free(body, TRUE);
         if (out_err) *out_err = strdup("无法创建临时请求文件");
         return NULL;
     }
-    ssize_t wr = write(fd, body->str, body->len); (void)wr;
+    size_t off = 0;
+    while (off < body->len) {
+        ssize_t wr = write(fd, body->str + off, body->len - off);
+        if (wr <= 0) break;
+        off += (size_t)wr;
+    }
     close(fd);
     g_string_free(body, TRUE);
 
@@ -282,8 +287,149 @@ char *formula_latex_to_mathml(const char *latex) {
     char *r = strdup(gs->str); g_string_free(gs, TRUE); return r;
 }
 
+static void pango_math_append(GString *gs, const char *s) {
+    static const struct { const char *cmd; const char *uni; } SYMS[] = {
+        {"alpha","α"},{"beta","β"},{"gamma","γ"},{"delta","δ"},{"epsilon","ε"},
+        {"varepsilon","ε"},{"zeta","ζ"},{"eta","η"},{"theta","θ"},{"lambda","λ"},
+        {"mu","μ"},{"nu","ν"},{"xi","ξ"},{"pi","π"},{"rho","ρ"},{"sigma","σ"},
+        {"tau","τ"},{"phi","φ"},{"varphi","φ"},{"chi","χ"},{"psi","ψ"},{"omega","ω"},
+        {"Gamma","Γ"},{"Delta","Δ"},{"Theta","Θ"},{"Lambda","Λ"},{"Pi","Π"},
+        {"Sigma","Σ"},{"Phi","Φ"},{"Psi","Ψ"},{"Omega","Ω"},
+        {"int","∫"},{"iint","∬"},{"sum","∑"},{"prod","∏"},{"infty","∞"},
+        {"pm","±"},{"mp","∓"},{"times","×"},{"cdot","·"},{"div","÷"},
+        {"le","≤"},{"leq","≤"},{"ge","≥"},{"geq","≥"},{"ne","≠"},{"neq","≠"},
+        {"approx","≈"},{"equiv","≡"},{"to","→"},{"rightarrow","→"},{"leftarrow","←"},
+        {"Rightarrow","⇒"},{"partial","∂"},{"nabla","∇"},{"in","∈"},{"notin","∉"},
+        {"subset","⊂"},{"forall","∀"},{"exists","∃"},{"degree","°"},
+        {"quad","  "},{"qquad","    "},{","," "},{";"," "},{" "," "}
+    };
+    const char *p = s;
+    while (*p) {
+        if (*p == '\\') {
+            p++;
+            char cmd[32]; int k = 0;
+            if (isalpha((unsigned char)*p)) {
+                while (isalpha((unsigned char)*p) && k < 30) cmd[k++] = *p++;
+            } else if (*p) { cmd[k++] = *p++; }
+            cmd[k] = '\0';
+            while (*p == ' ') p++;
+            if (strcmp(cmd, "frac") == 0) {
+                char a[160] = {0}, b[160] = {0};
+                if (*p == '{') {
+                    p++; int dep = 1, ai = 0;
+                    while (*p && dep > 0) {
+                        if (*p == '{') dep++;
+                        else if (*p == '}') { if (--dep == 0) { p++; break; } }
+                        if (ai < 158) a[ai++] = *p;
+                        p++;
+                    }
+                }
+                while (*p == ' ') p++;
+                if (*p == '{') {
+                    p++; int dep = 1, bi = 0;
+                    while (*p && dep > 0) {
+                        if (*p == '{') dep++;
+                        else if (*p == '}') { if (--dep == 0) { p++; break; } }
+                        if (bi < 158) b[bi++] = *p;
+                        p++;
+                    }
+                }
+                g_string_append(gs, "("); pango_math_append(gs, a);
+                g_string_append(gs, ")/("); pango_math_append(gs, b);
+                g_string_append(gs, ")");
+            } else if (strcmp(cmd, "sqrt") == 0) {
+                char a[160] = {0};
+                if (*p == '{') {
+                    p++; int dep = 1, ai = 0;
+                    while (*p && dep > 0) {
+                        if (*p == '{') dep++;
+                        else if (*p == '}') { if (--dep == 0) { p++; break; } }
+                        if (ai < 158) a[ai++] = *p;
+                        p++;
+                    }
+                }
+                g_string_append(gs, "√("); pango_math_append(gs, a); g_string_append(gs, ")");
+            } else if (strcmp(cmd, "left") == 0 || strcmp(cmd, "right") == 0 ||
+                       strcmp(cmd, "text") == 0 || strcmp(cmd, "mathrm") == 0) {
+                /* keep inner text */
+            } else {
+                bool found = false;
+                for (size_t i = 0; i < sizeof(SYMS) / sizeof(SYMS[0]); i++) {
+                    if (strcmp(cmd, SYMS[i].cmd) == 0) {
+                        g_string_append(gs, SYMS[i].uni); found = true; break;
+                    }
+                }
+                if (!found && k > 0) {
+                    gchar *esc = g_markup_escape_text(cmd, -1);
+                    g_string_append(gs, esc); g_free(esc);
+                }
+            }
+        } else if (*p == '^' || *p == '_') {
+            bool is_sup = (*p == '^'); p++;
+            char sub[128] = {0};
+            if (*p == '{') {
+                p++; int dep = 1, si = 0;
+                while (*p && dep > 0) {
+                    if (*p == '{') dep++;
+                    else if (*p == '}') { if (--dep == 0) { p++; break; } }
+                    if (si < 126) sub[si++] = *p;
+                    p++;
+                }
+            } else if (*p) {
+                const char *nx = g_utf8_find_next_char(p, NULL);
+                gssize cl = (nx && nx > p) ? (gssize)(nx - p) : 1;
+                if (cl > 126) cl = 126;
+                memcpy(sub, p, (size_t)cl); sub[cl] = '\0'; p += cl;
+            }
+            g_string_append(gs, is_sup ? "<sup>" : "<sub>");
+            pango_math_append(gs, sub);
+            g_string_append(gs, is_sup ? "</sup>" : "</sub>");
+        } else if (*p == '{' || *p == '}') {
+            p++;
+        } else {
+            const char *nx = g_utf8_find_next_char(p, NULL);
+            gssize cl = (nx && nx > p) ? (gssize)(nx - p) : 1;
+            if (g_utf8_validate(p, cl, NULL)) {
+                gchar *esc = g_markup_escape_text(p, cl);
+                g_string_append(gs, esc); g_free(esc);
+            }
+            p += cl;
+        }
+    }
+}
+
+char *formula_latex_to_pango_preview(const char *latex) {
+    if (!latex || !*latex) return strdup("<span foreground='#94A3B8'>(无公式内容)</span>");
+    GString *gs = g_string_new("<span font_desc='Serif 17' foreground='#F1F5F9'>");
+    pango_math_append(gs, latex);
+    g_string_append(gs, "</span>");
+    char *r = strdup(gs->str); g_string_free(gs, TRUE);
+    if (!pango_parse_markup(r, -1, 0, NULL, NULL, NULL, NULL)) {
+        free(r);
+        gchar *safe = g_markup_escape_text(latex, -1);
+        GString *fb = g_string_new("<span font_desc='Serif 15' foreground='#F1F5F9'>");
+        g_string_append(fb, safe); g_string_append(fb, "</span>");
+        g_free(safe);
+        r = strdup(fb->str); g_string_free(fb, TRUE);
+    }
+    return r;
+}
+
 /* ---- Formula Dialog ---- */
-typedef struct { GtkWidget *win; GtkTextBuffer *buf; } FormulaCtx;
+typedef struct { GtkWidget *win; GtkWidget *preview_lbl; GtkTextBuffer *buf; } FormulaCtx;
+static void f_buf_changed(GtkTextBuffer *buf, gpointer d) {
+    FormulaCtx *ctx = d;
+    GtkTextIter s, e; gtk_text_buffer_get_bounds(buf, &s, &e);
+    gchar *t = gtk_text_buffer_get_text(buf, &s, &e, FALSE);
+    char *mk = formula_latex_to_pango_preview(t ? t : "");
+    gtk_label_set_markup(GTK_LABEL(ctx->preview_lbl), mk);
+    free(mk); g_free(t);
+}
+static gboolean win_esc_close(GtkWidget *w, GdkEventKey *ev, gpointer d) {
+    (void)d;
+    if (ev->keyval == GDK_KEY_Escape) { gtk_widget_destroy(w); return TRUE; }
+    return FALSE;
+}
 static void f_copy_fmt(GtkButton *b, gpointer d) {
     int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "fmt"));
     FormulaCtx *ctx = d;
@@ -307,7 +453,7 @@ static gboolean formula_done_idle(gpointer d) {
     FormulaCtx *ctx = calloc(1, sizeof(FormulaCtx));
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Sholuna 公式识别 (LaTeX / Typst / AsciiMath / MathML)");
-    gtk_window_set_default_size(GTK_WINDOW(win), 560, 280);
+    gtk_window_set_default_size(GTK_WINDOW(win), 580, 340);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
@@ -315,11 +461,27 @@ static gboolean formula_done_idle(gpointer d) {
 
     GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(vb), 12);
+
+    GtkWidget *pframe = gtk_frame_new("实时预览");
+    ctx->preview_lbl = gtk_label_new("");
+    gtk_label_set_selectable(GTK_LABEL(ctx->preview_lbl), TRUE);
+    gtk_label_set_line_wrap(GTK_LABEL(ctx->preview_lbl), TRUE);
+    gtk_widget_set_margin_top(ctx->preview_lbl, 10);
+    gtk_widget_set_margin_bottom(ctx->preview_lbl, 10);
+    gtk_widget_set_margin_start(ctx->preview_lbl, 12);
+    gtk_widget_set_margin_end(ctx->preview_lbl, 12);
+    char *mk0 = formula_latex_to_pango_preview(job->latex ? job->latex : (job->err ? job->err : ""));
+    gtk_label_set_markup(GTK_LABEL(ctx->preview_lbl), mk0);
+    free(mk0);
+    gtk_container_add(GTK_CONTAINER(pframe), ctx->preview_lbl);
+    gtk_box_pack_start(GTK_BOX(vb), pframe, FALSE, FALSE, 0);
+
     GtkWidget *sc = gtk_scrolled_window_new(NULL, NULL);
     GtkWidget *tv = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
     ctx->buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
     gtk_text_buffer_set_text(ctx->buf, job->latex ? job->latex : (job->err ? job->err : ""), -1);
+    g_signal_connect(ctx->buf, "changed", G_CALLBACK(f_buf_changed), ctx);
     gtk_container_add(GTK_CONTAINER(sc), tv);
     gtk_box_pack_start(GTK_BOX(vb), sc, TRUE, TRUE, 0);
 
@@ -332,10 +494,12 @@ static gboolean formula_done_idle(gpointer d) {
         g_signal_connect(b, "clicked", G_CALLBACK(f_copy_fmt), ctx);
         gtk_box_pack_start(GTK_BOX(hb), b, FALSE, FALSE, 0);
     }
+    g_signal_connect(win, "key-press-event", G_CALLBACK(win_esc_close), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(f_destroy), ctx);
     gtk_box_pack_start(GTK_BOX(vb), hb, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(win), vb);
     gtk_widget_show_all(win);
+    gtk_widget_grab_focus(tv);
 
     if (job->latex && *job->latex) clipboard_copy_text(job->latex);
     cairo_surface_destroy(job->surf); free(job->latex); free(job->err); free(job);
@@ -635,6 +799,7 @@ static gboolean table_done_idle(gpointer d) {
         g_signal_connect(b, "clicked", G_CALLBACK(tbl_btn_cb), ctx);
         gtk_box_pack_start(GTK_BOX(hb), b, FALSE, FALSE, 0);
     }
+    g_signal_connect(win, "key-press-event", G_CALLBACK(win_esc_close), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(tbl_destroy), ctx);
     gtk_box_pack_start(GTK_BOX(vb), hb, FALSE, FALSE, 0);
     gtk_container_add(GTK_CONTAINER(win), vb);

@@ -44,6 +44,7 @@ typedef enum {
     BTN_QR,
     BTN_BEAUTIFY,
     BTN_2X,
+    BTN_ACTIONS,
     BTN_SEP3,
     BTN_PIN,
     BTN_SAVE,
@@ -205,6 +206,7 @@ static const struct {
     {BTN_QR,          false, 26, "识别二维码/条形码 (Q)"},
     {BTN_BEAUTIFY,    false, 26, "美化/套壳 (B 开关 · Shift+B 切预设)"},
     {BTN_2X,          false, 26, "2× 超清放大开关"},
+    {BTN_ACTIONS,     false, 26, "执行自定义动作 (Shift+A)"},
     {BTN_SEP3,        true,   8, NULL},
     {BTN_PIN,         false, 26, "贴图到屏幕 (Tab / Ctrl+T)"},
     {BTN_SAVE,        false, 26, "保存多格式 (Ctrl+S, 快速 Ctrl+Shift+S)"},
@@ -217,8 +219,37 @@ static bool is_draw_tool(ToolType t) {
 }
 
 static bool tb_btn_hidden(ToolbarBtnId id) {
+    if (id == BTN_ACTIONS && actions_count() == 0) return true;
     if (id < 32 && (g_app.cfg.hidden_tools_mask & (1u << (unsigned)id))) return true;
     return false;
+}
+
+static const OverlayToolOption CUSTOM_TOOLS[] = {
+    {BTN_POLYLINE,    "折线"},
+    {BTN_CURVE_ARROW, "曲线箭头"},
+    {BTN_NUMBER,      "序号"},
+    {BTN_PEN,         "画笔"},
+    {BTN_HIGHLIGHTER, "荧光笔"},
+    {BTN_MOSAIC,      "马赛克"},
+    {BTN_BLUR,        "模糊"},
+    {BTN_ERASER,      "橡皮擦"},
+    {BTN_SPOTLIGHT,   "聚光灯"},
+    {BTN_MAGNIFIER,   "放大镜"},
+    {BTN_LONG,        "长截图"},
+    {BTN_RECORD,      "录屏"},
+    {BTN_OCR,         "OCR"},
+    {BTN_FORMULA,     "公式"},
+    {BTN_TABLE,       "表格"},
+    {BTN_TRANSLATE,   "翻译"},
+    {BTN_QR,          "扫码"},
+    {BTN_BEAUTIFY,    "美化"},
+    {BTN_2X,          "2×放大"},
+    {BTN_ACTIONS,     "自定义动作"},
+};
+
+int overlay_get_customizable_tools(const OverlayToolOption **out) {
+    if (out) *out = CUSTOM_TOOLS;
+    return (int)(sizeof(CUSTOM_TOOLS) / sizeof(CUSTOM_TOOLS[0]));
 }
 
 static void round_rect_path(cairo_t *cr, double x, double y, double w, double h, double r) {
@@ -631,6 +662,60 @@ static void finish_export(CopyMode mode) {
     }
 }
 
+typedef struct { char path[PATH_MAX]; int w, h; } OvActPayload;
+static void ov_act_item_cb(GtkMenuItem *mi, gpointer d) {
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(mi), "act-idx"));
+    OvActPayload *pl = d;
+    if (pl && idx >= 0) actions_run_on_file(idx, pl->path, pl->w, pl->h);
+}
+static void ov_act_edit_cb(GtkMenuItem *mi, gpointer d) { (void)mi; (void)d; actions_show_editor(NULL); }
+static void ov_act_deactivate_cb(GtkMenuShell *ms, gpointer d) {
+    (void)ms;
+    free(d);
+}
+static void finish_custom_action_menu(void) {
+    commit_text_entry();
+    if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
+    g_last_sel = g_ov.sel;
+    cairo_surface_t *baked = bake_selection_with_shape(g_ov.beautify);
+    bool up = g_ov.upscale_2x;
+    /* Release XGrabKeyboard via close_overlay() before popping GTK menu */
+    close_overlay();
+    if (!baked) return;
+    cairo_surface_t *out = up ? surface_upscale_2x_crisp(baked) : surface_clone_preserve(baked);
+    int dpi = up ? 192 : 96;
+    cairo_surface_destroy(baked);
+    if (!out) return;
+    config_ensure_dirs(&g_app.cfg);
+    OvActPayload *pl = calloc(1, sizeof(OvActPayload));
+    pl->w = cairo_image_surface_get_width(out);
+    pl->h = cairo_image_surface_get_height(out);
+    const char *fmt = g_app.cfg.save_format[0] ? g_app.cfg.save_format : "png";
+    expand_filename_template(pl->path, sizeof(pl->path), g_app.cfg.save_dir, g_app.cfg.filename_tpl, pl->w, pl->h, fmt);
+    if (!image_save_surface(out, pl->path, fmt, g_app.cfg.save_quality, g_app.cfg.png_level, dpi)) {
+        cairo_surface_destroy(out); free(pl); return;
+    }
+    history_add(pl->path, pl->w, pl->h, 0);
+    cairo_surface_destroy(out);
+
+    GtkWidget *menu = gtk_menu_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(menu), "sholuna-dark");
+    int ac = actions_count();
+    for (int i = 0; i < ac; i++) {
+        GtkWidget *mi = gtk_menu_item_new_with_label(actions_get(i)->name);
+        g_object_set_data(G_OBJECT(mi), "act-idx", GINT_TO_POINTER(i));
+        g_signal_connect(mi, "activate", G_CALLBACK(ov_act_item_cb), pl);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    }
+    if (ac > 0) gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    GtkWidget *me = gtk_menu_item_new_with_label("编辑自定义动作...");
+    g_signal_connect(me, "activate", G_CALLBACK(ov_act_edit_cb), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), me);
+    g_signal_connect(menu, "deactivate", G_CALLBACK(ov_act_deactivate_cb), pl);
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), NULL);
+}
+
 static void finish_quick_save(void) {
     commit_text_entry();
     if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
@@ -954,6 +1039,11 @@ static void draw_tb_icon(cairo_t *cr, ToolbarBtnId id, double cx, double cy, boo
         case BTN_2X:
             cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 9.5); cairo_move_to(cr, cx - 6, cy + 3.5); cairo_show_text(cr, "2×"); break;
+        case BTN_ACTIONS:
+            cairo_set_line_width(cr, 1.5);
+            cairo_move_to(cr, cx + 1.5, cy - 6); cairo_line_to(cr, cx - 3.5, cy + 0.5);
+            cairo_line_to(cr, cx + 0.5, cy + 0.5); cairo_line_to(cr, cx - 1.5, cy + 6);
+            cairo_stroke(cr); break;
         case BTN_PIN:
             cairo_move_to(cr, cx, cy + 6.5); cairo_line_to(cr, cx, cy + 1);
             cairo_move_to(cr, cx - 4.5, cy + 1); cairo_line_to(cr, cx + 4.5, cy + 1);
@@ -1576,6 +1666,7 @@ static bool handle_toolbar_click(int mx, int my) {
                     case BTN_QR:          finish_qr_action(); return true;
                     case BTN_BEAUTIFY:    g_ov.beautify = !g_ov.beautify; break;
                     case BTN_2X:          g_ov.upscale_2x = !g_ov.upscale_2x; break;
+                    case BTN_ACTIONS:     finish_custom_action_menu(); return true;
                     case BTN_PIN:         finish_pin(); return true;
                     case BTN_SAVE:        finish_save_dialog(); return true;
                     case BTN_DONE:        finish_export(g_app.cfg.copy_mode); return true;
@@ -2319,6 +2410,7 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
                 } else { g_ov.beautify = !g_ov.beautify; }
                 break;
             case GDK_KEY_b: g_ov.beautify = !g_ov.beautify; break;
+            case GDK_KEY_A: if (shift) { finish_custom_action_menu(); return TRUE; } return FALSE;
             case GDK_KEY_q: case GDK_KEY_Q: finish_qr_action(); return TRUE;
             case GDK_KEY_l: case GDK_KEY_L: finish_longshot(); return TRUE;
             case GDK_KEY_g: case GDK_KEY_G: finish_recorder(); return TRUE;

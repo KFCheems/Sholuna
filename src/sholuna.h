@@ -13,7 +13,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "4.0.0"
+#define SHOLUNA_VERSION "4.1.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 64
 #define MAX_PINS 64
@@ -199,6 +199,10 @@ typedef struct {
     bool rec_sys_audio;
     bool rec_mic_audio;
     bool rec_webcam;
+    int rec_countdown;        /* 0, 3, 5 */
+    bool rec_draw_mouse;      /* x11grab -draw_mouse */
+    char rec_sys_dev[192];    /* "auto" or PulseAudio/PipeWire monitor name */
+    char rec_mic_dev[192];    /* "auto" or PulseAudio/PipeWire source name */
     int scroll_interval_ms;   /* 100..2000 */
     int scroll_steps;         /* wheel ticks per auto-scroll */
     char ai_api_url[512];
@@ -383,6 +387,7 @@ char *ai_vision_chat_surface_sync(cairo_surface_t *surf, const char *prompt, cha
 char *formula_latex_to_typst(const char *latex);
 char *formula_latex_to_asciimath(const char *latex);
 char *formula_latex_to_mathml(const char *latex);
+char *formula_latex_to_pango_preview(const char *latex);
 void ai_formula_run_on_surface(cairo_surface_t *surf);
 void ai_table_run_on_surface(cairo_surface_t *surf);
 bool table_export_csv(char ***cells, int rows, int cols, const char *path);
@@ -393,6 +398,11 @@ bool table_export_xlsx(char ***cells, int rows, int cols, const char *path);
 void translate_run_on_surface(cairo_surface_t *surf, int pin_x, int pin_y);
 
 /* overlay.c */
+typedef struct {
+    int bit_id;
+    const char *label;
+} OverlayToolOption;
+int overlay_get_customizable_tools(const OverlayToolOption **out);
 void overlay_start(OverlayMode mode);
 void overlay_start_delayed(int sec);
 void overlay_cancel(void);
@@ -426,6 +436,7 @@ void pin_create_from_file(const char *path);
 bool pin_create_from_gif_file(const char *path, int x, int y);
 void pin_create_from_clipboard(void);
 void pin_create_from_text(const char *text);
+char *pin_markdown_to_pango_markup(const char *md);
 void pin_create_whiteboard(int w, int h);
 bool pin_restore_last(void);
 void pin_toggle_all_visibility(void);
@@ -484,6 +495,7 @@ Rect surface_auto_trim_margins(cairo_surface_t *surf);
 void longshot_start(Rect r);
 
 /* recorder.c */
+int recorder_list_audio_sources(bool monitors, char out[][192], int max_n);
 void recorder_start(Rect r);
 void recorder_stop_if_active(void);
 

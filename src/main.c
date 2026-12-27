@@ -839,7 +839,98 @@ static int run_self_test(void) {
     {
         actions_load();
         int ac = actions_count();
-        printf("[PASS] 18. Custom Actions (%d loaded) + config v4.0.0 schema verified\n", ac);
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v4.1.0 schema verified\n", ac);
+    }
+
+    /* 19. Pure-C Code 39 + 90-deg Vertical EAN-13 + High-version QR (v15+) roundtrip */
+    {
+        static const struct { char ch; uint16_t mask; } C39[44] = {
+            {'0', 0x034}, {'1', 0x121}, {'2', 0x061}, {'3', 0x160}, {'4', 0x031},
+            {'5', 0x130}, {'6', 0x070}, {'7', 0x025}, {'8', 0x124}, {'9', 0x064},
+            {'A', 0x109}, {'B', 0x049}, {'C', 0x148}, {'D', 0x019}, {'E', 0x118},
+            {'F', 0x058}, {'G', 0x00D}, {'H', 0x10C}, {'I', 0x04C}, {'J', 0x01C},
+            {'K', 0x103}, {'L', 0x043}, {'M', 0x142}, {'N', 0x013}, {'O', 0x112},
+            {'P', 0x052}, {'Q', 0x007}, {'R', 0x106}, {'S', 0x046}, {'T', 0x016},
+            {'U', 0x181}, {'V', 0x0C1}, {'W', 0x1C0}, {'X', 0x091}, {'Y', 0x190},
+            {'Z', 0x0D0}, {'-', 0x085}, {'.', 0x184}, {' ', 0x0C4}, {'$', 0x0A8},
+            {'/', 0x0A2}, {'+', 0x08A}, {'%', 0x02A}, {'*', 0x094}
+        };
+        const char *c39_txt = "*SHOLUNA-41*";
+        cairo_surface_t *cs = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 520, 60);
+        cairo_t *ccr = cairo_create(cs); cairo_set_source_rgb(ccr, 1, 1, 1); cairo_paint(ccr);
+        cairo_set_source_rgb(ccr, 0, 0, 0);
+        int cx = 20;
+        for (const char *p = c39_txt; *p; p++) {
+            uint16_t m = 0; for (int q = 0; q < 44; q++) if (C39[q].ch == *p) { m = C39[q].mask; break; }
+            for (int k = 0; k < 9; k++) {
+                int w = ((m >> (8 - k)) & 1) ? 5 : 2;
+                if ((k & 1) == 0) cairo_rectangle(ccr, cx, 10, w, 40);
+                cx += w;
+            }
+            cx += 2;
+        }
+        cairo_fill(ccr); cairo_destroy(ccr);
+        char c39_out[64] = {0}; bool is_bc = false;
+        bool c39_ok = code_decode_surface(cs, c39_out, sizeof(c39_out), &is_bc) && is_bc && strcmp(c39_out, "SHOLUNA-41") == 0;
+        cairo_surface_destroy(cs);
+
+        /* 90-deg vertical EAN-13 */
+        static const char *L[10] = {"0001101","0011001","0010011","0111101","0100011","0110001","0101111","0111011","0110111","0001011"};
+        static const char *G[10] = {"0100111","0110011","0011011","0100001","0111011","0111001","0000101","0010001","0001001","0010111"};
+        static const char *R[10] = {"1110010","1100110","1101100","1000010","1011100","1001110","1010000","1000100","1001000","1110100"};
+        static const int PAR[10] = {0x00,0x0B,0x0D,0x0E,0x13,0x19,0x1C,0x15,0x16,0x1A};
+        const char *ean = "6901234567892";
+        char bits[128] = {0}; strcat(bits, "101");
+        int pat = PAR[ean[0] - '0'];
+        for (int i = 0; i < 6; i++) strcat(bits, ((pat >> (5 - i)) & 1) ? G[ean[1 + i] - '0'] : L[ean[1 + i] - '0']);
+        strcat(bits, "01010");
+        for (int i = 0; i < 6; i++) strcat(bits, R[ean[7 + i] - '0']);
+        strcat(bits, "101");
+        cairo_surface_t *vs = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 60, 240);
+        cairo_t *vcr = cairo_create(vs); cairo_set_source_rgb(vcr, 1, 1, 1); cairo_paint(vcr);
+        cairo_set_source_rgb(vcr, 0, 0, 0);
+        for (int i = 0; bits[i]; i++) if (bits[i] == '1') cairo_rectangle(vcr, 10, 20 + i * 2, 40, 2);
+        cairo_fill(vcr); cairo_destroy(vcr);
+        char vout[64] = {0}; bool vis_bc = false;
+        bool vean_ok = code_decode_surface(vs, vout, sizeof(vout), &vis_bc) && vis_bc && strcmp(vout, ean) == 0;
+        cairo_surface_destroy(vs);
+
+        /* High-version QR (v15+, 360-byte payload) roundtrip */
+        char big[361];
+        for (int i = 0; i < 360; i++) big[i] = (char)('A' + (i % 26));
+        big[360] = '\0';
+        cairo_surface_t *hq = qr_encode_surface(big, 3);
+        char hq_out[512] = {0};
+        bool hq_ok = hq && qr_decode_surface(hq, hq_out, sizeof(hq_out)) && strcmp(hq_out, big) == 0;
+        if (hq) cairo_surface_destroy(hq);
+
+        if (c39_ok && vean_ok && hq_ok)
+            printf("[PASS] 19. Code39 (\"%s\") + vertical EAN-13 + QR v15+ (360B) roundtrip\n", c39_out);
+        else {
+            printf("[FAIL] 19. Code39=%d(\"%s\") vEAN=%d(\"%s\") QR15+=%d\n", c39_ok, c39_out, vean_ok, vout, hq_ok);
+            fails++;
+        }
+    }
+
+    /* 20. Chinese UTF-8 Markdown + Formula Pango math preview + audio source probe */
+    {
+        char *mk = pin_markdown_to_pango_markup("# 中文标题\n- **加粗**与`代码`与*斜体*与~~删除~~");
+        bool md_ok = mk && g_utf8_validate(mk, -1, NULL) &&
+                     pango_parse_markup(mk, -1, 0, NULL, NULL, NULL, NULL) &&
+                     strstr(mk, "中文标题") && strstr(mk, "<b>加粗</b>") &&
+                     strstr(mk, "<i>斜体</i>") && strstr(mk, "<s>删除</s>");
+        char *fm = formula_latex_to_pango_preview("E = mc^2 + \\int_0^1 x^2 \\, dx");
+        bool fm_ok = fm && g_utf8_validate(fm, -1, NULL) &&
+                     pango_parse_markup(fm, -1, 0, NULL, NULL, NULL, NULL) &&
+                     strstr(fm, "∫") && strstr(fm, "<sup>2</sup>");
+        char mon[8][192]; int nm = recorder_list_audio_sources(true, mon, 8);
+        free(mk); free(fm);
+        if (md_ok && fm_ok)
+            printf("[PASS] 20. UTF-8 Chinese Markdown + Formula Pango preview + audio probe (%d monitors)\n", nm);
+        else {
+            printf("[FAIL] 20. md_ok=%d fm_ok=%d monitors=%d\n", md_ok, fm_ok, nm);
+            fails++;
+        }
     }
 
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
@@ -873,7 +964,7 @@ static void print_usage(void) {
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (18/18)\n"
+        "  sholuna --self-test            Run automated verification suite (20/20)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }

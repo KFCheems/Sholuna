@@ -220,10 +220,56 @@ typedef struct {
     GtkWidget *dlg, *e_dir, *c_fmt, *s_qual, *e_tpl, *c_mode, *s_png, *k_auto, *k_not, *k_ball, *s_delay;
     GtkWidget *k_2x, *k_mag, *k_beautify, *c_bpreset, *s_rad, *s_shd, *s_bpad, *e_wm, *k_trans;
     GtkWidget *k_thumb, *k_pocr, *k_pshd, *e_phex, *s_pwid;
-    GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *k_sysa, *k_mica, *k_cam, *s_siv;
+    GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *k_sysa, *k_mica, *k_cam, *k_mouse, *c_cd, *c_sysd, *c_micd, *s_siv;
     GtkWidget *e_url, *e_model, *e_key, *e_lang;
     GtkWidget *k_hk_en, *k_hk_fs, *e_hk[HK_COUNT];
+    uint32_t pending_hidden_mask;
 } PrefsUi;
+
+typedef struct { GtkWidget *chks[32]; int ids[32]; int n; } ToolCustCtx;
+static void tool_cust_reset_cb(GtkButton *b, gpointer d) {
+    (void)b; ToolCustCtx *ctx = d;
+    for (int i = 0; i < ctx->n; i++) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx->chks[i]), TRUE);
+}
+static void prefs_tools_cb(GtkButton *b, gpointer d) {
+    (void)b; PrefsUi *ui = d;
+    const OverlayToolOption *opts = NULL;
+    int n = overlay_get_customizable_tools(&opts);
+    if (n > 32) n = 32;
+    GtkWidget *dwin = gtk_dialog_new_with_buttons(
+        "自定义截图工具栏按钮", GTK_WINDOW(ui->dlg), GTK_DIALOG_MODAL,
+        "取消", GTK_RESPONSE_CANCEL, "确定", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(dwin), "sholuna-dark");
+    GtkWidget *ca = gtk_dialog_get_content_area(GTK_DIALOG(dwin));
+    gtk_container_set_border_width(GTK_CONTAINER(ca), 12);
+    GtkWidget *g = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(g), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(g), 14);
+    ToolCustCtx ctx = {0}; ctx.n = n;
+    for (int i = 0; i < n; i++) {
+        ctx.ids[i] = opts[i].bit_id;
+        ctx.chks[i] = gtk_check_button_new_with_label(opts[i].label);
+        bool vis = !(ui->pending_hidden_mask & (1u << (unsigned)opts[i].bit_id));
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.chks[i]), vis);
+        gtk_grid_attach(GTK_GRID(g), ctx.chks[i], i % 4, i / 4, 1, 1);
+    }
+    gtk_box_pack_start(GTK_BOX(ca), g, TRUE, TRUE, 6);
+    GtkWidget *br = gtk_button_new_with_label("全部显示");
+    gtk_widget_set_halign(br, GTK_ALIGN_START);
+    g_signal_connect(br, "clicked", G_CALLBACK(tool_cust_reset_cb), &ctx);
+    gtk_box_pack_start(GTK_BOX(ca), br, FALSE, FALSE, 4);
+    gtk_widget_show_all(dwin);
+    if (gtk_dialog_run(GTK_DIALOG(dwin)) == GTK_RESPONSE_ACCEPT) {
+        uint32_t mask = ui->pending_hidden_mask;
+        for (int i = 0; i < n; i++) {
+            uint32_t bit = 1u << (unsigned)ctx.ids[i];
+            if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx.chks[i]))) mask &= ~bit;
+            else mask |= bit;
+        }
+        ui->pending_hidden_mask = mask;
+    }
+    gtk_widget_destroy(dwin);
+}
 
 static void prefs_actions_cb(GtkButton *b, gpointer d) {
     (void)b; PrefsUi *ui = d;
@@ -300,11 +346,12 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 4.0 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 4.1 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 740, 560);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
     ui.dlg = dlg;
+    ui.pending_hidden_mask = g_app.cfg.hidden_tools_mask;
 
     GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -413,6 +460,10 @@ void tray_show_preferences(void) {
     ui.k_trans = gtk_check_button_new_with_label("透明预设下导出 RGBA 背景");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_trans), g_app.cfg.beautify_transparent);
     gtk_box_pack_start(GTK_BOX(p2), ui.k_trans, FALSE, FALSE, 0);
+    GtkWidget *btn_tc = gtk_button_new_with_label("自定义工具栏显示按钮...");
+    gtk_widget_set_halign(btn_tc, GTK_ALIGN_START);
+    g_signal_connect(btn_tc, "clicked", G_CALLBACK(prefs_tools_cb), &ui);
+    gtk_box_pack_start(GTK_BOX(p2), btn_tc, FALSE, FALSE, 4);
     gtk_stack_add_titled(GTK_STACK(stack), p2, "cap", "截图与美化");
 
     /* Tab 3: 贴图 */
@@ -484,6 +535,41 @@ void tray_show_preferences(void) {
     ui.k_cam = gtk_check_button_new_with_label("默认叠加摄像头画中画 (需 /dev/video*)");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_cam), g_app.cfg.rec_webcam);
     gtk_box_pack_start(GTK_BOX(p4), ui.k_cam, FALSE, FALSE, 0);
+
+    ui.k_mouse = gtk_check_button_new_with_label("录屏时录制鼠标指针");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_mouse), g_app.cfg.rec_draw_mouse);
+    gtk_box_pack_start(GTK_BOX(p4), ui.k_mouse, FALSE, FALSE, 0);
+
+    ui.c_cd = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_cd), "无 (0s)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_cd), "3 秒");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_cd), "5 秒");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.c_cd),
+                             g_app.cfg.rec_countdown == 3 ? 1 : (g_app.cfg.rec_countdown == 5 ? 2 : 0));
+    add_row(p4, "录屏前倒计时:", ui.c_cd);
+
+    char sys_devs[16][192], mic_devs[16][192];
+    int n_sys = recorder_list_audio_sources(true, sys_devs, 16);
+    int n_mic = recorder_list_audio_sources(false, mic_devs, 16);
+    ui.c_sysd = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_sysd), "auto");
+    int sel_s = 0;
+    for (int i = 0; i < n_sys; i++) {
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_sysd), sys_devs[i]);
+        if (strcmp(g_app.cfg.rec_sys_dev, sys_devs[i]) == 0) sel_s = i + 1;
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.c_sysd), sel_s);
+    add_row(p4, "系统音频源:", ui.c_sysd);
+
+    ui.c_micd = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_micd), "auto");
+    int sel_m = 0;
+    for (int i = 0; i < n_mic; i++) {
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_micd), mic_devs[i]);
+        if (strcmp(g_app.cfg.rec_mic_dev, mic_devs[i]) == 0) sel_m = i + 1;
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.c_micd), sel_m);
+    add_row(p4, "麦克风源:", ui.c_micd);
 
     ui.s_siv = gtk_spin_button_new_with_range(100, 2000, 20);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui.s_siv), g_app.cfg.scroll_interval_ms);
@@ -589,6 +675,7 @@ void tray_show_preferences(void) {
         g_app.cfg.beautify_padding = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.s_bpad));
         snprintf(g_app.cfg.watermark_text, sizeof(g_app.cfg.watermark_text), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_wm)));
         g_app.cfg.beautify_transparent = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_trans));
+        g_app.cfg.hidden_tools_mask = ui.pending_hidden_mask;
         g_app.cfg.pin_auto_ocr = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_pocr));
         g_app.cfg.pin_shadow = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_pshd));
         g_app.cfg.pin_dblclick_thumb = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_thumb));
@@ -603,6 +690,13 @@ void tray_show_preferences(void) {
         g_app.cfg.rec_sys_audio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_sysa));
         g_app.cfg.rec_mic_audio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_mica));
         g_app.cfg.rec_webcam = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_cam));
+        g_app.cfg.rec_draw_mouse = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_mouse));
+        int cdi = gtk_combo_box_get_active(GTK_COMBO_BOX(ui.c_cd));
+        g_app.cfg.rec_countdown = (cdi == 1) ? 3 : ((cdi == 2) ? 5 : 0);
+        gchar *sd = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(ui.c_sysd));
+        if (sd) { snprintf(g_app.cfg.rec_sys_dev, sizeof(g_app.cfg.rec_sys_dev), "%s", sd); g_free(sd); }
+        gchar *md = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(ui.c_micd));
+        if (md) { snprintf(g_app.cfg.rec_mic_dev, sizeof(g_app.cfg.rec_mic_dev), "%s", md); g_free(md); }
         g_app.cfg.scroll_interval_ms = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.s_siv));
         snprintf(g_app.cfg.ai_api_url, sizeof(g_app.cfg.ai_api_url), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_url)));
         snprintf(g_app.cfg.ai_model, sizeof(g_app.cfg.ai_model), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_model)));
@@ -620,7 +714,7 @@ void tray_show_preferences(void) {
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 4.0", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 4.1", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -631,7 +725,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 4.0 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 4.1 高清无损截图贴图");
     g_menu = gtk_menu_new();
     g_object_ref_sink(g_menu);
     app_indicator_set_menu(g_ind, GTK_MENU(g_menu));

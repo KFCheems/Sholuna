@@ -73,6 +73,7 @@ typedef struct PinWin {
     bool shift_drag_ready;
     int drag_start_rx, drag_start_ry;
     int drag_win_x, drag_win_y;
+    uint8_t snap_edges; /* 1=L, 2=R, 4=T, 8=B */
 
     bool edit_mode;
     ToolType edit_tool;
@@ -175,6 +176,18 @@ int pin_count(void) { return g_pin_count; }
 
 static int pin_shadow_pad(const PinWin *p) {
     return (p->has_shadow && !p->thumb_mode) ? 10 : 0;
+}
+
+static void pin_display_size(const PinWin *p, int *out_w, int *out_h) {
+    if (p->thumb_mode) { *out_w = 76; *out_h = 76; return; }
+    int sw = cairo_image_surface_get_width(p->surf);
+    int sh = cairo_image_surface_get_height(p->surf);
+    bool swap = (p->rot_deg == 90 || p->rot_deg == 270);
+    int dw = swap ? sh : sw, dh = swap ? sw : sh;
+    *out_w = (int)(dw * p->zoom + 0.5);
+    *out_h = (int)(dh * p->zoom + 0.5);
+    if (*out_w < 16) *out_w = 16;
+    if (*out_h < 16) *out_h = 16;
 }
 
 static gboolean hud_clear_cb(gpointer data) {
@@ -862,6 +875,18 @@ static gboolean on_pin_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         cairo_show_text(cr, p->live_paused ? "PAUS" : "LIVE");
     }
 
+    if (p->snap_edges) {
+        cairo_save(cr);
+        cairo_set_source_rgba(cr, 0.13, 0.83, 0.93, 0.95);
+        cairo_set_line_width(cr, 2.5);
+        if (p->snap_edges & 1) { cairo_move_to(cr, pad + 1.0, pad); cairo_line_to(cr, pad + 1.0, pad + ih); }
+        if (p->snap_edges & 2) { cairo_move_to(cr, pad + iw - 1.0, pad); cairo_line_to(cr, pad + iw - 1.0, pad + ih); }
+        if (p->snap_edges & 4) { cairo_move_to(cr, pad, pad + 1.0); cairo_line_to(cr, pad + iw, pad + 1.0); }
+        if (p->snap_edges & 8) { cairo_move_to(cr, pad, pad + ih - 1.0); cairo_line_to(cr, pad + iw, pad + ih - 1.0); }
+        cairo_stroke(cr);
+        cairo_restore(cr);
+    }
+
     if (p->hud_text[0]) {
         PangoLayout *lo = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 9");
@@ -1288,9 +1313,77 @@ static gboolean on_pin_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
         return TRUE;
     }
     if (p->dragging) {
-        gtk_window_move(GTK_WINDOW(p->win),
-                        p->drag_win_x + ((int)ev->x_root - p->drag_start_rx),
-                        p->drag_win_y + ((int)ev->y_root - p->drag_start_ry));
+        int nx = p->drag_win_x + ((int)ev->x_root - p->drag_start_rx);
+        int ny = p->drag_win_y + ((int)ev->y_root - p->drag_start_ry);
+        uint8_t new_snap = 0;
+        for (int i = 0; i < g_pin_count; i++) {
+            if (g_pins[i] != p && g_pins[i]->snap_edges) {
+                g_pins[i]->snap_edges = 0;
+                gtk_widget_queue_draw(g_pins[i]->area);
+            }
+        }
+        if (!(ev->state & GDK_MOD1_MASK)) {
+            int pad = pin_shadow_pad(p);
+            int iw = 0, ih = 0;
+            pin_display_size(p, &iw, &ih);
+            int lx = nx + pad, rx = nx + pad + iw, cx = lx + iw / 2;
+            int ty = ny + pad, by = ny + pad + ih, cy = ty + ih / 2;
+            int best_dx = 9, best_dy = 9;
+            int snap_dx = 0, snap_dy = 0;
+            uint8_t sx_edge = 0, sy_edge = 0;
+            PinWin *px_partner = NULL, *py_partner = NULL;
+            uint8_t px_pedge = 0, py_pedge = 0;
+
+            Display *dpy = capture_xdisplay();
+            int sw = dpy ? DisplayWidth(dpy, DefaultScreen(dpy)) : 1920;
+            int sh = dpy ? DisplayHeight(dpy, DefaultScreen(dpy)) : 1080;
+            int scx[2] = { 0, sw }, scy[2] = { 0, sh };
+            for (int k = 0; k < 2; k++) {
+                int d1 = scx[k] - lx; if (abs(d1) < best_dx) { best_dx = abs(d1); snap_dx = d1; sx_edge = 1; px_partner = NULL; }
+                int d2 = scx[k] - rx; if (abs(d2) < best_dx) { best_dx = abs(d2); snap_dx = d2; sx_edge = 2; px_partner = NULL; }
+                int d3 = scy[k] - ty; if (abs(d3) < best_dy) { best_dy = abs(d3); snap_dy = d3; sy_edge = 4; py_partner = NULL; }
+                int d4 = scy[k] - by; if (abs(d4) < best_dy) { best_dy = abs(d4); snap_dy = d4; sy_edge = 8; py_partner = NULL; }
+            }
+
+            for (int i = 0; i < g_pin_count; i++) {
+                PinWin *q = g_pins[i];
+                if (q == p || !q->win || !gtk_widget_get_visible(q->win)) continue;
+                int qx = 0, qy = 0; gtk_window_get_position(GTK_WINDOW(q->win), &qx, &qy);
+                int qpad = pin_shadow_pad(q), qw = 0, qh = 0; pin_display_size(q, &qw, &qh);
+                int ql = qx + qpad, qr = ql + qw, qc = ql + qw / 2;
+                int qt = qy + qpad, qb = qt + qh, qcy = qt + qh / 2;
+                int xc[5][3] = {
+                    { ql - lx, 1, 1 }, { qr - lx, 1, 2 },
+                    { ql - rx, 2, 1 }, { qr - rx, 2, 2 }, { qc - cx, 3, 3 }
+                };
+                for (int k = 0; k < 5; k++) {
+                    if (abs(xc[k][0]) < best_dx) {
+                        best_dx = abs(xc[k][0]); snap_dx = xc[k][0];
+                        sx_edge = (uint8_t)xc[k][1]; px_partner = q; px_pedge = (uint8_t)xc[k][2];
+                    }
+                }
+                int yc[5][3] = {
+                    { qt - ty, 4, 4 }, { qb - ty, 4, 8 },
+                    { qt - by, 8, 4 }, { qb - by, 8, 8 }, { qcy - cy, 12, 12 }
+                };
+                for (int k = 0; k < 5; k++) {
+                    if (abs(yc[k][0]) < best_dy) {
+                        best_dy = abs(yc[k][0]); snap_dy = yc[k][0];
+                        sy_edge = (uint8_t)yc[k][1]; py_partner = q; py_pedge = (uint8_t)yc[k][2];
+                    }
+                }
+            }
+            if (best_dx <= 8) {
+                nx += snap_dx; new_snap |= sx_edge;
+                if (px_partner) { px_partner->snap_edges |= px_pedge; gtk_widget_queue_draw(px_partner->area); }
+            }
+            if (best_dy <= 8) {
+                ny += snap_dy; new_snap |= sy_edge;
+                if (py_partner) { py_partner->snap_edges |= py_pedge; gtk_widget_queue_draw(py_partner->area); }
+            }
+        }
+        if (p->snap_edges != new_snap) { p->snap_edges = new_snap; gtk_widget_queue_draw(p->area); }
+        gtk_window_move(GTK_WINDOW(p->win), nx, ny);
         pin_reposition_edit_bar(p);
         return TRUE;
     }
@@ -1319,6 +1412,12 @@ static gboolean on_pin_release(GtkWidget *w, GdkEventButton *ev, gpointer data) 
         pin_show_hud(p, "按 Ctrl+C 复制选中文字");
     }
     p->dragging = false; p->shift_drag_ready = false;
+    for (int i = 0; i < g_pin_count; i++) {
+        if (g_pins[i]->snap_edges) {
+            g_pins[i]->snap_edges = 0;
+            gtk_widget_queue_draw(g_pins[i]->area);
+        }
+    }
     return TRUE;
 }
 
@@ -1821,32 +1920,61 @@ void pin_close_by_id(uint64_t id) {
     if (p && !p->locked) pin_close_internal(p, true);
 }
 
-static char *markdown_to_pango(const char *md) {
+char *pin_markdown_to_pango_markup(const char *md) {
+    if (!md) return strdup("");
     GString *out = g_string_new("");
     const char *p = md;
+    bool in_fence = false;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
         char line[1024];
         if (len >= sizeof(line)) len = sizeof(line) - 1;
         memcpy(line, p, len); line[len] = '\0';
-        if (strncmp(line, "# ", 2) == 0) {
-            gchar *esc = g_markup_escape_text(line + 2, -1);
-            g_string_append_printf(out, "<span weight='bold' size='x-large'>%s</span>", esc);
+        if (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+
+        if (strncmp(line, "```", 3) == 0) {
+            in_fence = !in_fence;
+            if (eol) p = eol + 1; else break;
+            continue;
+        }
+        if (in_fence) {
+            gchar *esc = g_markup_escape_text(line, -1);
+            g_string_append_printf(out, "<tt><span background='#E8EDF5'> %s </span></tt>", esc);
+            g_free(esc);
+        } else if (strcmp(line, "---") == 0 || strcmp(line, "***") == 0) {
+            g_string_append(out, "<span foreground='#94A3B8'>────────────────────</span>");
+        } else if (strncmp(line, "### ", 4) == 0) {
+            gchar *esc = g_markup_escape_text(line + 4, -1);
+            g_string_append_printf(out, "<span weight='bold' size='medium'>%s</span>", esc);
             g_free(esc);
         } else if (strncmp(line, "## ", 3) == 0) {
             gchar *esc = g_markup_escape_text(line + 3, -1);
             g_string_append_printf(out, "<span weight='bold' size='large'>%s</span>", esc);
             g_free(esc);
+        } else if (strncmp(line, "# ", 2) == 0) {
+            gchar *esc = g_markup_escape_text(line + 2, -1);
+            g_string_append_printf(out, "<span weight='bold' size='x-large'>%s</span>", esc);
+            g_free(esc);
         } else {
             const char *s = line;
-            if (strncmp(s, "- ", 2) == 0) { g_string_append(out, "• "); s += 2; }
+            if (strncmp(s, "- ", 2) == 0 || strncmp(s, "* ", 2) == 0) {
+                g_string_append(out, "• "); s += 2;
+            }
             while (*s) {
                 if (s[0] == '*' && s[1] == '*') {
                     const char *end = strstr(s + 2, "**");
                     if (end) {
                         gchar *esc = g_markup_escape_text(s + 2, (gssize)(end - (s + 2)));
                         g_string_append_printf(out, "<b>%s</b>", esc); g_free(esc);
+                        s = end + 2; continue;
+                    }
+                }
+                if (s[0] == '~' && s[1] == '~') {
+                    const char *end = strstr(s + 2, "~~");
+                    if (end) {
+                        gchar *esc = g_markup_escape_text(s + 2, (gssize)(end - (s + 2)));
+                        g_string_append_printf(out, "<s>%s</s>", esc); g_free(esc);
                         s = end + 2; continue;
                     }
                 }
@@ -1858,14 +1986,35 @@ static char *markdown_to_pango(const char *md) {
                         g_free(esc); s = end + 1; continue;
                     }
                 }
-                gchar *ch = g_markup_escape_text(s, 1);
-                g_string_append(out, ch); g_free(ch); s++;
+                if (s[0] == '*' && s[1] != '*' && s[1] != ' ' && s[1] != '\0') {
+                    const char *end = strchr(s + 1, '*');
+                    if (end && end > s + 1) {
+                        gchar *esc = g_markup_escape_text(s + 1, (gssize)(end - (s + 1)));
+                        g_string_append_printf(out, "<i>%s</i>", esc); g_free(esc);
+                        s = end + 1; continue;
+                    }
+                }
+                const char *nx = g_utf8_find_next_char(s, NULL);
+                gssize clen = (nx && nx > s) ? (gssize)(nx - s) : 1;
+                if (g_utf8_validate(s, clen, NULL)) {
+                    gchar *ch = g_markup_escape_text(s, clen);
+                    g_string_append(out, ch); g_free(ch);
+                } else {
+                    g_string_append_c(out, '?');
+                }
+                s += clen;
             }
         }
         if (eol) { g_string_append_c(out, '\n'); p = eol + 1; } else break;
     }
     char *res = strdup(out->str);
     g_string_free(out, TRUE);
+    if (!pango_parse_markup(res, -1, 0, NULL, NULL, NULL, NULL)) {
+        free(res);
+        gchar *safe = g_markup_escape_text(md, -1);
+        res = strdup(safe);
+        g_free(safe);
+    }
     return res;
 }
 
@@ -1901,7 +2050,7 @@ void pin_create_from_text(const char *text) {
         return;
     }
 
-    char *markup = markdown_to_pango(text);
+    char *markup = pin_markdown_to_pango_markup(text);
     cairo_surface_t *tmp = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
     cairo_t *tc = cairo_create(tmp);
     PangoLayout *lo = pango_cairo_create_layout(tc);

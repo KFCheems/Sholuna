@@ -93,6 +93,10 @@ void config_init_defaults(PixConfig *cfg) {
     cfg->rec_sys_audio = false;
     cfg->rec_mic_audio = false;
     cfg->rec_webcam = false;
+    cfg->rec_countdown = 0;
+    cfg->rec_draw_mouse = true;
+    snprintf(cfg->rec_sys_dev, sizeof(cfg->rec_sys_dev), "auto");
+    snprintf(cfg->rec_mic_dev, sizeof(cfg->rec_mic_dev), "auto");
     cfg->scroll_interval_ms = 260;
     cfg->scroll_steps = 4;
     snprintf(cfg->ai_api_url, sizeof(cfg->ai_api_url), "http://127.0.0.1:11434/v1/chat/completions");
@@ -221,6 +225,15 @@ bool config_load(PixConfig *cfg) {
             cfg->rec_mic_audio = parse_bool(v);
         } else if (strcmp(k, "rec_webcam") == 0) {
             cfg->rec_webcam = parse_bool(v);
+        } else if (strcmp(k, "rec_countdown") == 0) {
+            int cd = atoi(v);
+            cfg->rec_countdown = (cd == 3 || cd == 5) ? cd : 0;
+        } else if (strcmp(k, "rec_draw_mouse") == 0) {
+            cfg->rec_draw_mouse = parse_bool(v);
+        } else if (strcmp(k, "rec_sys_dev") == 0 && *v) {
+            snprintf(cfg->rec_sys_dev, sizeof(cfg->rec_sys_dev), "%s", v);
+        } else if (strcmp(k, "rec_mic_dev") == 0 && *v) {
+            snprintf(cfg->rec_mic_dev, sizeof(cfg->rec_mic_dev), "%s", v);
         } else if (strcmp(k, "scroll_interval_ms") == 0) {
             int ms = atoi(v);
             cfg->scroll_interval_ms = ms < 100 ? 100 : (ms > 2000 ? 2000 : ms);
@@ -313,6 +326,10 @@ bool config_save(const PixConfig *cfg) {
         "rec_sys_audio=%s\n"
         "rec_mic_audio=%s\n"
         "rec_webcam=%s\n"
+        "rec_countdown=%d\n"
+        "rec_draw_mouse=%s\n"
+        "rec_sys_dev=%s\n"
+        "rec_mic_dev=%s\n"
         "\n[LongShot]\n"
         "scroll_interval_ms=%d\n"
         "scroll_steps=%d\n"
@@ -366,6 +383,10 @@ bool config_save(const PixConfig *cfg) {
         cfg->rec_sys_audio ? "true" : "false",
         cfg->rec_mic_audio ? "true" : "false",
         cfg->rec_webcam ? "true" : "false",
+        cfg->rec_countdown,
+        cfg->rec_draw_mouse ? "true" : "false",
+        cfg->rec_sys_dev[0] ? cfg->rec_sys_dev : "auto",
+        cfg->rec_mic_dev[0] ? cfg->rec_mic_dev : "auto",
         cfg->scroll_interval_ms,
         cfg->scroll_steps,
         cfg->ai_api_url,
