@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sholuna
+Name[zh_CN]=Sholuna 高清无损截图贴图
+Comment=Pure C lossless screenshot, pin, scrolling capture, recorder & OCR for Linux X11
+Comment[zh_CN]=纯 C 原生无损截图、防压缩复制、贴图、长截图、录屏与离线 OCR
+Exec=sholuna snip
+Icon=sholuna
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false

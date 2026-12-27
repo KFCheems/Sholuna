@@ -1,0 +1,47 @@
+CC = gcc
+PKGS = gtk+-3.0 gdk-x11-3.0 cairo pangocairo libpng x11 xext xfixes xrandr xcomposite xtst xi ayatana-appindicator3-0.1
+
+CFLAGS = -O2 -s -Wall -Wextra -Wno-unused-parameter -std=gnu11 $(shell pkg-config --cflags $(PKGS))
+LDFLAGS = $(shell pkg-config --libs $(PKGS)) -lm -lpthread -ldl
+
+SRCS = \
+	src/theme.c \
+	src/config.c \
+	src/capture.c \
+	src/png_io.c \
+	src/clipboard.c \
+	src/qr.c \
+	src/annotate.c \
+	src/ocr.c \
+	src/translate.c \
+	src/overlay.c \
+	src/pin.c \
+	src/longshot.c \
+	src/recorder.c \
+	src/tray.c \
+	src/main.c
+
+TARGET = sholuna
+PREFIX ?= $(HOME)/.local
+BINDIR = $(PREFIX)/bin
+DATADIR = $(PREFIX)/share
+
+.PHONY: all install test clean
+
+all: $(TARGET)
+
+$(TARGET): $(SRCS) src/sholuna.h
+	$(CC) $(CFLAGS) $(SRCS) -o $(TARGET) $(LDFLAGS)
+
+install: $(TARGET)
+	install -d $(BINDIR)
+	install -m 0755 $(TARGET) $(BINDIR)/$(TARGET)
+	install -d $(DATADIR)/icons/hicolor/scalable/apps $(DATADIR)/applications
+	install -m 0644 assets/sholuna.svg $(DATADIR)/icons/hicolor/scalable/apps/sholuna.svg
+	install -m 0644 assets/sholuna.desktop $(DATADIR)/applications/sholuna.desktop
+
+test: $(TARGET)
+	./$(TARGET) --self-test
+
+clean:
+	rm -f $(TARGET)
