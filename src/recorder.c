@@ -402,11 +402,58 @@ typedef struct {
     double dur;
     int vw, vh;
     bool has_audio;
+    bool vaapi_used;
+    double last_t0, last_t1;
+    int last_fps, last_cl, last_ct, last_cr, last_cb;
+    char last_fmt[16];
 } TrimCtx;
+
+static int g_vaapi_state = -1; /* -1 untested, 0 unavailable, 1 ok */
+static char g_vaapi_dev[64] = "";
+
+bool recorder_probe_vaapi(char *dev_out, size_t sz) {
+    if (g_vaapi_state < 0) {
+        g_vaapi_state = 0;
+        for (int i = 128; i <= 129; i++) {
+            char dev[64];
+            snprintf(dev, sizeof(dev), "/dev/dri/renderD%d", i);
+            struct stat st;
+            if (stat(dev, &st) != 0) continue;
+            char init_arg[96];
+            snprintf(init_arg, sizeof(init_arg), "vaapi=va:%s", dev);
+            char *argv[] = {
+                "/usr/bin/ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-init_hw_device", init_arg,
+                "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.05",
+                "-vf", "format=nv12,hwupload",
+                "-c:v", "h264_vaapi", "-f", "null", "-", NULL
+            };
+            gint status = -1;
+            if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                             NULL, NULL, NULL, NULL, &status, NULL) && status == 0) {
+                g_vaapi_state = 1;
+                snprintf(g_vaapi_dev, sizeof(g_vaapi_dev), "%s", dev);
+                break;
+            }
+        }
+    }
+    if (g_vaapi_state == 1 && dev_out && sz > 0) snprintf(dev_out, sz, "%s", g_vaapi_dev);
+    return g_vaapi_state == 1;
+}
+
+static void launch_export_ffmpeg(TrimCtx *ctx, double t0, double t1, const char *fmt, int fps,
+                                 int cl, int ct, int cr, int cb, bool allow_vaapi);
 
 static void on_trim_export_done(GPid pid, gint status, gpointer d) {
     TrimCtx *ctx = (TrimCtx *)d;
     g_spawn_close_pid(pid);
+    if (status != 0 && ctx->vaapi_used) {
+        /* Fallback cleanly to software libx264 on VAAPI encode failure */
+        ctx->vaapi_used = false;
+        launch_export_ffmpeg(ctx, ctx->last_t0, ctx->last_t1, ctx->last_fmt,
+                             ctx->last_fps, ctx->last_cl, ctx->last_ct, ctx->last_cr, ctx->last_cb, false);
+        return;
+    }
     unlink(ctx->mkv_path);
     unlink(ctx->thumb_path);
     rec_finish_notify(ctx->out_path, status);
@@ -414,14 +461,19 @@ static void on_trim_export_done(GPid pid, gint status, gpointer d) {
 }
 
 static void launch_export_ffmpeg(TrimCtx *ctx, double t0, double t1, const char *fmt, int fps,
-                                 int cl, int ct, int cr, int cb) {
+                                 int cl, int ct, int cr, int cb, bool allow_vaapi) {
     if (t1 <= t0 + 0.1) t1 = ctx->dur;
+    ctx->last_t0 = t0; ctx->last_t1 = t1; ctx->last_fps = fps;
+    ctx->last_cl = cl; ctx->last_ct = ct; ctx->last_cr = cr; ctx->last_cb = cb;
+    snprintf(ctx->last_fmt, sizeof(ctx->last_fmt), "%s", fmt);
+    ctx->vaapi_used = false;
+
     const char *ext = (strcmp(fmt, "gif") == 0) ? "gif"
                     : (strcmp(fmt, "webp") == 0) ? "webp"
                     : (strcmp(fmt, "apng") == 0) ? "apng" : "mp4";
     make_screenshot_path(ctx->out_path, sizeof(ctx->out_path), g_app.cfg.save_dir, "Sholuna_rec", ext);
 
-    char ss_arg[32], to_arg[32], vf_arg[280];
+    char ss_arg[32], to_arg[32], vf_arg[280], vdev[64] = "";
     snprintf(ss_arg, sizeof(ss_arg), "%.2f", t0);
     snprintf(to_arg, sizeof(to_arg), "%.2f", t1);
 
@@ -432,9 +484,16 @@ static void launch_export_ffmpeg(TrimCtx *ctx, double t0, double t1, const char 
         snprintf(crop_pre, sizeof(crop_pre), "crop=%d:%d:%d:%d,", cw, ch, cl, ct);
     }
 
-    char *argv[36]; int n = 0;
+    bool use_vaapi = allow_vaapi && strcmp(fmt, "mp4") == 0 &&
+                     (cw >= 128 && ch >= 128) &&
+                     g_app.cfg.rec_hw_accel && recorder_probe_vaapi(vdev, sizeof(vdev));
+
+    char *argv[40]; int n = 0;
     argv[n++] = "/usr/bin/ffmpeg";
     argv[n++] = "-y"; argv[n++] = "-hide_banner"; argv[n++] = "-loglevel"; argv[n++] = "error";
+    if (use_vaapi) {
+        argv[n++] = "-vaapi_device"; argv[n++] = vdev;
+    }
     argv[n++] = "-ss"; argv[n++] = ss_arg;
     argv[n++] = "-to"; argv[n++] = to_arg;
     argv[n++] = "-i"; argv[n++] = ctx->mkv_path;
@@ -462,6 +521,13 @@ static void launch_export_ffmpeg(TrimCtx *ctx, double t0, double t1, const char 
         argv[n++] = "-vf"; argv[n++] = vf_arg;
         argv[n++] = "-c:v"; argv[n++] = "libwebp_anim";
         argv[n++] = "-quality"; argv[n++] = "90"; argv[n++] = "-loop"; argv[n++] = "0";
+    } else if (use_vaapi) {
+        ctx->vaapi_used = true;
+        snprintf(vf_arg, sizeof(vf_arg), "%sformat=nv12,hwupload", crop_pre);
+        argv[n++] = "-vf"; argv[n++] = vf_arg;
+        argv[n++] = "-c:v"; argv[n++] = "h264_vaapi";
+        argv[n++] = "-qp"; argv[n++] = "20";
+        if (ctx->has_audio) { argv[n++] = "-c:a"; argv[n++] = "aac"; argv[n++] = "-b:a"; argv[n++] = "128k"; }
     } else {
         if (crop_pre[0]) {
             crop_pre[strlen(crop_pre) - 1] = '\0';
@@ -503,7 +569,7 @@ static void on_trim_export_cb(GtkButton *b, gpointer d) {
     if (fps <= 0) fps = 24;
     gtk_widget_destroy(ctx->win);
     ctx->win = NULL;
-    launch_export_ffmpeg(ctx, t0, t1, fmts[fi], fps, cl, ct, cr, cb);
+    launch_export_ffmpeg(ctx, t0, t1, fmts[fi], fps, cl, ct, cr, cb, true);
 }
 
 static void on_trim_cancel_cb(GtkButton *b, gpointer d) {
@@ -538,7 +604,7 @@ static void open_trim_window(const char *mkv_path, const char *fmt, int fps) {
     g_spawn_sync(NULL, targv, NULL, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 
     if (!g_app.cfg.rec_trim_preview) {
-        launch_export_ffmpeg(ctx, 0.0, ctx->dur, fmt, fps, 0, 0, 0, 0);
+        launch_export_ffmpeg(ctx, 0.0, ctx->dur, fmt, fps, 0, 0, 0, 0, true);
         return;
     }
 

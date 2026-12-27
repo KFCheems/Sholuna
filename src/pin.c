@@ -94,6 +94,15 @@ typedef struct PinWin {
 
     char hud_text[64];
     guint hud_timer;
+
+    /* In-Pin Ctrl+F OCR live search bar */
+    GtkWidget *find_bar;
+    GtkWidget *find_entry;
+    GtkWidget *find_lbl;
+    char find_query[128];
+    int find_matches[256];
+    int find_count;
+    int find_idx;
 } PinWin;
 
 static PinWin *g_pins[MAX_PINS];
@@ -353,6 +362,116 @@ static void pin_destroy_edit_bar(PinWin *p) {
     p->edit_bar = NULL;
 }
 
+static void pin_destroy_find_bar(PinWin *p) {
+    if (!p->find_bar) return;
+    GdkWindow *fw = gtk_widget_get_window(p->find_bar);
+    if (fw) app_unregister_own_window(GDK_WINDOW_XID(fw));
+    gtk_widget_destroy(p->find_bar);
+    p->find_bar = p->find_entry = p->find_lbl = NULL;
+    p->find_count = 0; p->find_idx = 0; p->find_query[0] = '\0';
+    if (p->area) gtk_widget_queue_draw(p->area);
+}
+
+static void pin_update_find_matches(PinWin *p) {
+    p->find_count = 0;
+    if (!p->find_query[0] || !p->ocr_ready) {
+        if (p->find_lbl) gtk_label_set_text(GTK_LABEL(p->find_lbl), p->ocr_ready ? "0/0" : "OCR中...");
+        if (p->area) gtk_widget_queue_draw(p->area);
+        return;
+    }
+    char *lq = g_utf8_strdown(p->find_query, -1);
+    for (int i = 0; i < p->ocr_words.count && p->find_count < 256; i++) {
+        char *lw = g_utf8_strdown(p->ocr_words.words[i].text, -1);
+        if (strstr(lw, lq)) p->find_matches[p->find_count++] = i;
+        g_free(lw);
+    }
+    g_free(lq);
+    if (p->find_count == 0) p->find_idx = 0;
+    else if (p->find_idx >= p->find_count) p->find_idx = 0;
+    if (p->find_lbl) {
+        char b[32];
+        if (p->find_count == 0) snprintf(b, sizeof(b), "0/0");
+        else snprintf(b, sizeof(b), "%d/%d", p->find_idx + 1, p->find_count);
+        gtk_label_set_text(GTK_LABEL(p->find_lbl), b);
+    }
+    if (p->area) gtk_widget_queue_draw(p->area);
+}
+
+static void pin_find_changed_cb(GtkEntry *e, gpointer d) {
+    PinWin *p = d;
+    snprintf(p->find_query, sizeof(p->find_query), "%s", gtk_entry_get_text(e));
+    p->find_idx = 0;
+    pin_update_find_matches(p);
+}
+
+static void pin_find_step(PinWin *p, int dir) {
+    if (p->find_count <= 0) return;
+    p->find_idx = (p->find_idx + dir + p->find_count) % p->find_count;
+    if (p->find_lbl) {
+        char b[32]; snprintf(b, sizeof(b), "%d/%d", p->find_idx + 1, p->find_count);
+        gtk_label_set_text(GTK_LABEL(p->find_lbl), b);
+    }
+    if (p->area) gtk_widget_queue_draw(p->area);
+}
+
+static void pin_find_prev_cb(GtkButton *b, gpointer d) { (void)b; pin_find_step(d, -1); }
+static void pin_find_next_cb(GtkButton *b, gpointer d) { (void)b; pin_find_step(d, 1); }
+static void pin_find_close_cb(GtkButton *b, gpointer d) { (void)b; pin_destroy_find_bar(d); }
+
+static gboolean pin_find_key_cb(GtkWidget *w, GdkEventKey *ev, gpointer d) {
+    (void)w; PinWin *p = d;
+    if (ev->keyval == GDK_KEY_Escape) { pin_destroy_find_bar(p); return TRUE; }
+    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
+        pin_find_step(p, (ev->state & GDK_SHIFT_MASK) ? -1 : 1);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void pin_show_find_bar(PinWin *p) {
+    if (!p->ocr_ready) pin_start_ocr(p);
+    if (p->find_bar) {
+        gtk_window_present(GTK_WINDOW(p->find_bar));
+        gtk_widget_grab_focus(p->find_entry);
+        return;
+    }
+    GtkWidget *fb = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_decorated(GTK_WINDOW(fb), FALSE);
+    gtk_window_set_keep_above(GTK_WINDOW(fb), TRUE);
+    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(fb), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(fb), "sholuna-hud");
+
+    GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    p->find_entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(p->find_entry), 16);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(p->find_entry), "搜图中文字...");
+    p->find_lbl = gtk_label_new(p->ocr_ready ? "0/0" : "OCR中...");
+    GtkWidget *bp = gtk_button_new_with_label("↑");
+    GtkWidget *bn = gtk_button_new_with_label("↓");
+    GtkWidget *bx = gtk_button_new_with_label("×");
+    g_signal_connect(p->find_entry, "changed", G_CALLBACK(pin_find_changed_cb), p);
+    g_signal_connect(p->find_entry, "key-press-event", G_CALLBACK(pin_find_key_cb), p);
+    g_signal_connect(bp, "clicked", G_CALLBACK(pin_find_prev_cb), p);
+    g_signal_connect(bn, "clicked", G_CALLBACK(pin_find_next_cb), p);
+    g_signal_connect(bx, "clicked", G_CALLBACK(pin_find_close_cb), p);
+    gtk_box_pack_start(GTK_BOX(hb), p->find_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), p->find_lbl, FALSE, FALSE, 2);
+    gtk_box_pack_start(GTK_BOX(hb), bp, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bx, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(fb), hb);
+
+    int wx = p->base_x, wy = p->base_y;
+    if (p->win) gtk_window_get_position(GTK_WINDOW(p->win), &wx, &wy);
+    int fy = wy > 46 ? wy - 42 : wy + 6;
+    gtk_window_move(GTK_WINDOW(fb), wx < 6 ? 6 : wx, fy);
+    gtk_widget_show_all(fb);
+    GdkWindow *fgw = gtk_widget_get_window(fb);
+    if (fgw) app_register_own_window(GDK_WINDOW_XID(fgw));
+    p->find_bar = fb;
+    gtk_widget_grab_focus(p->find_entry);
+}
+
 static void pin_close_internal(PinWin *p, bool push_trash) {
     if (!p) return;
     if (push_trash) trash_push_pin(p);
@@ -361,6 +480,7 @@ static void pin_close_internal(PinWin *p, bool push_trash) {
     if (p->hud_timer) { g_source_remove(p->hud_timer); p->hud_timer = 0; }
     if (p->anim_iter) { g_object_unref(p->anim_iter); p->anim_iter = NULL; }
     if (p->anim) { g_object_unref(p->anim); p->anim = NULL; }
+    pin_destroy_find_bar(p);
     pin_destroy_edit_bar(p);
     if (p->win) {
         GdkWindow *gw = gtk_widget_get_window(p->win);
@@ -823,6 +943,26 @@ static gboolean on_pin_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
             }
             cairo_fill(cr);
         }
+        /* In-Pin Ctrl+F OCR search highlights */
+        if (p->find_count > 0 && p->ocr_words.count > 0 && p->rot_deg == 0) {
+            for (int k = 0; k < p->find_count; k++) {
+                int wi = p->find_matches[k];
+                if (wi < 0 || wi >= p->ocr_words.count) continue;
+                OcrWord *ow = &p->ocr_words.words[wi];
+                if (k == p->find_idx) {
+                    cairo_set_source_rgba(cr, 0.98, 0.56, 0.14, 0.52);
+                    cairo_rectangle(cr, ow->x - 2, ow->y - 2, ow->w + 4, ow->h + 4);
+                    cairo_fill_preserve(cr);
+                    cairo_set_source_rgb(cr, 0.98, 0.45, 0.09);
+                    cairo_set_line_width(cr, 1.8);
+                    cairo_stroke(cr);
+                } else {
+                    cairo_set_source_rgba(cr, 0.98, 0.80, 0.08, 0.42);
+                    cairo_rectangle(cr, ow->x - 1, ow->y - 1, ow->w + 2, ow->h + 2);
+                    cairo_fill(cr);
+                }
+            }
+        }
         if (!p->hide_marks) {
             annot_render_all(cr, draw_src, &p->annots, 0, 0);
             if (p->has_draft) annot_render_item(cr, draw_src, &p->draft, 0, 0);
@@ -1057,6 +1197,9 @@ static void pin_prompt_text_annot(PinWin *p, double ix, double iy) {
     gtk_widget_destroy(dlg);
 }
 
+static void menu_diff_cb(GtkMenuItem *m, gpointer d) { (void)m; (void)d; pin_diff_top_two(); }
+static void menu_find_cb(GtkMenuItem *m, gpointer d) { (void)m; pin_show_find_bar(d); }
+
 static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
     GtkWidget *menu = gtk_menu_new();
     if (p->sel_start_idx >= 0 && p->sel_end_idx >= 0) {
@@ -1084,6 +1227,7 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
         {"原地标注 (Space / E)",          G_CALLBACK(menu_edit_cb)},
         {"裁剪贴图 (K)",                  G_CALLBACK(menu_crop_cb)},
         {"OCR 提取全部文字 (Shift+C / O)", G_CALLBACK(menu_ocr_cb)},
+        {"贴图内搜索文字 (Ctrl+F)",       G_CALLBACK(menu_find_cb)},
         {"公式识别 LaTeX (∑)",            G_CALLBACK(menu_formula_cb)},
         {"表格识别 Excel/MD (⊞)",         G_CALLBACK(menu_table_cb)},
         {"AI 翻译此贴图 (Ctrl+Q)",        G_CALLBACK(menu_tr_cb)},
@@ -1098,6 +1242,7 @@ static void pin_popup_menu(PinWin *p, GdkEventButton *ev) {
         {NULL, NULL},
         {"横向合并全部可见贴图",          G_CALLBACK(menu_merge_h_cb)},
         {"纵向合并全部可见贴图",          G_CALLBACK(menu_merge_v_cb)},
+        {"双贴图视觉对比 (Diff)",         G_CALLBACK(menu_diff_cb)},
         {"全部转为缩略图",                G_CALLBACK(menu_all_thumb_cb)},
         {"展开全部缩略图",                G_CALLBACK(menu_all_expand_cb)},
         {"新建白板贴图",                  G_CALLBACK(menu_whiteboard_cb)},
@@ -1503,6 +1648,7 @@ static gboolean on_pin_key(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     }
     if (ctrl && (kv == GDK_KEY_y || kv == GDK_KEY_Y)) { annot_redo(&p->annots); gtk_widget_queue_draw(p->area); return TRUE; }
     if (ctrl && (kv == GDK_KEY_q || kv == GDK_KEY_Q)) { menu_tr_cb(NULL, p); return TRUE; }
+    if (ctrl && (kv == GDK_KEY_f || kv == GDK_KEY_F)) { pin_show_find_bar(p); return TRUE; }
     if (ctrl && shift && (kv == GDK_KEY_p || kv == GDK_KEY_P)) { tray_show_preferences(); return TRUE; }
     if (ctrl || alt) return FALSE;
 
@@ -1616,6 +1762,7 @@ static gboolean pin_ocr_done_idle(gpointer d) {
         p->ocr_words = job->words;
         p->ocr_ready = (p->ocr_words.count > 0);
         memset(&job->words, 0, sizeof(job->words));
+        if (p->find_bar) pin_update_find_matches(p);
     } else {
         ocr_words_free(&job->words);
     }
@@ -1918,6 +2065,92 @@ void pin_focus_by_id(uint64_t id) {
 void pin_close_by_id(uint64_t id) {
     PinWin *p = find_pin_by_id(id);
     if (p && !p->locked) pin_close_internal(p, true);
+}
+
+bool pin_diff_top_two(void) {
+    PinWin *pair[2] = {NULL, NULL};
+    int found = 0;
+    for (int i = g_pin_count - 1; i >= 0 && found < 2; i--) {
+        if (g_pins[i]->win && gtk_widget_get_visible(g_pins[i]->win)) pair[found++] = g_pins[i];
+    }
+    if (found < 2) {
+        sholuna_notify("Sholuna 视觉 Diff", "请至少保留 2 张可见贴图进行对比");
+        return false;
+    }
+    cairo_surface_t *sa = pin_build_rendered_surface(pair[1]);
+    cairo_surface_t *sb = pin_build_rendered_surface(pair[0]);
+    if (!sa || !sb) {
+        if (sa) cairo_surface_destroy(sa);
+        if (sb) cairo_surface_destroy(sb);
+        return false;
+    }
+    char la[32], lb[32];
+    snprintf(la, sizeof(la), "贴图 #%llu", (unsigned long long)pair[1]->id);
+    snprintf(lb, sizeof(lb), "贴图 #%llu", (unsigned long long)pair[0]->id);
+    diff_show_surfaces(sa, sb, la, lb);
+    cairo_surface_destroy(sa);
+    cairo_surface_destroy(sb);
+    return true;
+}
+
+int pin_export_workspace_items(const char *ws_dir, FILE *manifest_fp) {
+    if (!ws_dir || !manifest_fp) return 0;
+    int exported = 0;
+    for (int i = 0; i < g_pin_count; i++) {
+        PinWin *p = g_pins[i];
+        if (!p->surf) continue;
+        char img_name[64], img_path[PATH_MAX], slna_name[64] = "", slna_path[PATH_MAX];
+        snprintf(img_name, sizeof(img_name), "pin_%d.png", exported);
+        snprintf(img_path, sizeof(img_path), "%s/%s", ws_dir, img_name);
+        if (!png_save_surface(p->surf, img_path, 2, 96)) continue;
+        if (p->annots.count > 0) {
+            snprintf(slna_name, sizeof(slna_name), "pin_%d.slna", exported);
+            snprintf(slna_path, sizeof(slna_path), "%s/%s", ws_dir, slna_name);
+            annot_save_sidecar(slna_path, &p->annots, img_name, false, 0);
+        }
+        int wx = p->base_x, wy = p->base_y;
+        if (p->win) gtk_window_get_position(GTK_WINDOW(p->win), &wx, &wy);
+        fprintf(manifest_fp,
+                "[pin_%d]\nimg=%s\nslna=%s\nx=%d\ny=%d\nzoom=%.4f\nopacity=%.4f\n"
+                "rot=%d\nflip_h=%d\nflip_v=%d\nshadow=%d\nlocked=%d\nthumb=%d\n"
+                "gray=%d\ninvert=%d\nbright=%d\ngroup=%s\n",
+                exported, img_name, slna_name, wx, wy, p->zoom, p->opacity,
+                p->rot_deg, p->flip_h ? 1 : 0, p->flip_v ? 1 : 0, p->has_shadow ? 1 : 0,
+                p->locked ? 1 : 0, p->thumb_mode ? 1 : 0, p->grayscale ? 1 : 0,
+                p->invert ? 1 : 0, p->brightness, p->group[0] ? p->group : "默认");
+        exported++;
+    }
+    return exported;
+}
+
+void pin_create_from_workspace_entry(const char *img_path, const char *slna_path, const PinWsMeta *m) {
+    if (!img_path || !m) return;
+    cairo_surface_t *s = png_load_file(img_path);
+    if (!s) return;
+    PinWin *p = create_pin_internal(s, m->x, m->y, NULL, false);
+    cairo_surface_destroy(s);
+    if (!p) return;
+    p->zoom = (m->zoom >= 0.1 && m->zoom <= 5.0) ? m->zoom : 1.0;
+    p->opacity = (m->opacity >= 0.2 && m->opacity <= 1.0) ? m->opacity : 1.0;
+    p->rot_deg = m->rot_deg;
+    p->flip_h = m->flip_h;
+    p->flip_v = m->flip_v;
+    p->has_shadow = m->has_shadow;
+    p->locked = m->locked;
+    p->grayscale = m->grayscale;
+    p->invert = m->invert;
+    p->brightness = m->brightness;
+    snprintf(p->group, sizeof(p->group), "%s", m->group[0] ? m->group : "默认");
+    if (slna_path && *slna_path) {
+        annot_load_sidecar(slna_path, &p->annots, NULL, 0, NULL, NULL);
+    }
+    pin_invalidate_disp(p);
+    pin_update_size(p);
+    if (p->win) {
+        gtk_widget_set_opacity(p->win, p->opacity);
+        gtk_window_move(GTK_WINDOW(p->win), m->x, m->y);
+    }
+    if (m->thumb_mode && !p->thumb_mode) pin_toggle_thumb(p);
 }
 
 char *pin_markdown_to_pango_markup(const char *md) {

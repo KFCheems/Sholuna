@@ -73,7 +73,7 @@ void theme_init(void) {
         "  background-image: none;"
         "  background-color: #22A6F2;"
         "}"
-        ".sholuna-dark entry, .sholuna-dark textview text, .sholuna-dark spinbutton {"
+        ".sholuna-dark entry, .sholuna-hud entry, .sholuna-dark textview text, .sholuna-dark spinbutton, .sholuna-hud spinbutton {"
         "  background-image: none;"
         "  background-color: #14171E;"
         "  color: #F0F3F8;"

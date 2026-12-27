@@ -1140,3 +1140,181 @@ cairo_surface_t *annot_bake_ex(cairo_surface_t *base_surf, Rect crop, const Anno
 cairo_surface_t *annot_bake(cairo_surface_t *base_surf, Rect crop, const AnnotList *list) {
     return annot_bake_ex(base_surf, crop, list, false);
 }
+
+/* ---- Non-Destructive .slna Sidecar Project Persistence ---- */
+static void sidecar_esc_text(GString *gs, const char *s) {
+    if (!s) return;
+    for (; *s; s++) {
+        if (*s == '\\') g_string_append(gs, "\\\\");
+        else if (*s == '\n') g_string_append(gs, "\\n");
+        else if (*s == '\r') g_string_append(gs, "\\r");
+        else if (*s == '\t') g_string_append(gs, "\\t");
+        else g_string_append_c(gs, *s);
+    }
+}
+
+static char *sidecar_unesc_text(const char *s) {
+    if (!s) return strdup("");
+    GString *gs = g_string_new("");
+    for (; *s; s++) {
+        if (*s == '\\' && s[1]) {
+            s++;
+            if (*s == 'n') g_string_append_c(gs, '\n');
+            else if (*s == 'r') g_string_append_c(gs, '\r');
+            else if (*s == 't') g_string_append_c(gs, '\t');
+            else g_string_append_c(gs, *s);
+        } else {
+            g_string_append_c(gs, *s);
+        }
+    }
+    char *r = strdup(gs->str);
+    g_string_free(gs, TRUE);
+    return r;
+}
+
+bool annot_save_sidecar(const char *slna_path, const AnnotList *list, const char *raw_img_path,
+                        bool beautify, int beautify_preset) {
+    if (!slna_path || !list) return false;
+    FILE *fp = fopen(slna_path, "w");
+    if (!fp) return false;
+    fprintf(fp, "SLNA1\nraw=%s\nbeautify=%d\npreset=%d\nnext_num=%d\ncount=%d\n",
+            raw_img_path ? raw_img_path : "",
+            beautify ? 1 : 0, beautify_preset, list->next_number, list->count);
+    for (int i = 0; i < list->count; i++) {
+        const Annotation *a = &list->items[i];
+        GString *txt = g_string_new("");
+        sidecar_esc_text(txt, a->text);
+        fprintf(fp, "[item]\ntype=%d\nx1=%.3f\ny1=%.3f\nx2=%.3f\ny2=%.3f\ncx=%.3f\ncy=%.3f\n"
+                    "color=%.4f,%.4f,%.4f,%.4f\nthick=%.3f\nfilled=%d\nnum=%d\nfs=%d\n"
+                    "flags=%u\nstr=%d\nfam=%s\ntext=%s\npts=",
+                (int)a->type, a->x1, a->y1, a->x2, a->y2, a->ctrl_x, a->ctrl_y,
+                a->color.r, a->color.g, a->color.b, a->color.a,
+                a->thickness, a->filled ? 1 : 0, a->number, a->font_size,
+                a->style_flags, a->strength, a->font_family, txt->str);
+        g_string_free(txt, TRUE);
+        for (int p = 0; p < a->pt_count; p++) {
+            if (p > 0) fputc(';', fp);
+            fprintf(fp, "%.2f,%.2f", a->pts[p].x, a->pts[p].y);
+        }
+        fputc('\n', fp);
+    }
+    fclose(fp);
+    return true;
+}
+
+bool annot_load_sidecar(const char *slna_path, AnnotList *list, char *raw_img_out, size_t raw_sz,
+                        bool *beautify, int *beautify_preset) {
+    if (!slna_path || !list) return false;
+    if (raw_img_out && raw_sz > 0) raw_img_out[0] = '\0';
+    if (beautify) *beautify = false;
+    if (beautify_preset) *beautify_preset = 0;
+    FILE *fp = fopen(slna_path, "r");
+    if (!fp) return false;
+    annot_init(list);
+
+    char *line = NULL; size_t lcap = 0;
+    ssize_t llen;
+    Annotation cur; memset(&cur, 0, sizeof(cur));
+    bool in_item = false;
+    while ((llen = getline(&line, &lcap, fp)) >= 0) {
+        while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) line[--llen] = '\0';
+        if (strcmp(line, "[item]") == 0) {
+            if (in_item && list->count < MAX_ANNOTATIONS) {
+                list->items[list->count++] = cur;
+            } else if (in_item) {
+                annot_item_free(&cur);
+            }
+            memset(&cur, 0, sizeof(cur));
+            in_item = true;
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (!in_item) {
+            if (strcmp(k, "raw") == 0 && raw_img_out && raw_sz > 0) snprintf(raw_img_out, raw_sz, "%s", v);
+            else if (strcmp(k, "beautify") == 0 && beautify) *beautify = atoi(v) != 0;
+            else if (strcmp(k, "preset") == 0 && beautify_preset) *beautify_preset = atoi(v);
+            else if (strcmp(k, "next_num") == 0) list->next_number = atoi(v);
+        } else {
+            if (strcmp(k, "type") == 0) cur.type = (ToolType)atoi(v);
+            else if (strcmp(k, "x1") == 0) cur.x1 = atof(v);
+            else if (strcmp(k, "y1") == 0) cur.y1 = atof(v);
+            else if (strcmp(k, "x2") == 0) cur.x2 = atof(v);
+            else if (strcmp(k, "y2") == 0) cur.y2 = atof(v);
+            else if (strcmp(k, "cx") == 0) cur.ctrl_x = atof(v);
+            else if (strcmp(k, "cy") == 0) cur.ctrl_y = atof(v);
+            else if (strcmp(k, "color") == 0) sscanf(v, "%lf,%lf,%lf,%lf", &cur.color.r, &cur.color.g, &cur.color.b, &cur.color.a);
+            else if (strcmp(k, "thick") == 0) cur.thickness = atof(v);
+            else if (strcmp(k, "filled") == 0) cur.filled = atoi(v) != 0;
+            else if (strcmp(k, "num") == 0) cur.number = atoi(v);
+            else if (strcmp(k, "fs") == 0) cur.font_size = atoi(v);
+            else if (strcmp(k, "flags") == 0) cur.style_flags = (uint32_t)strtoul(v, NULL, 10);
+            else if (strcmp(k, "str") == 0) cur.strength = atoi(v);
+            else if (strcmp(k, "fam") == 0) snprintf(cur.font_family, sizeof(cur.font_family), "%s", v);
+            else if (strcmp(k, "text") == 0) { free(cur.text); cur.text = (*v) ? sidecar_unesc_text(v) : NULL; }
+            else if (strcmp(k, "pts") == 0 && *v) {
+                const char *p = v;
+                while (*p) {
+                    double px = 0, py = 0;
+                    if (sscanf(p, "%lf,%lf", &px, &py) == 2) annot_item_add_pt(&cur, px, py);
+                    const char *sc = strchr(p, ';');
+                    if (!sc) break;
+                    p = sc + 1;
+                }
+            }
+        }
+    }
+    if (in_item && list->count < MAX_ANNOTATIONS) list->items[list->count++] = cur;
+    else if (in_item) annot_item_free(&cur);
+    free(line);
+    fclose(fp);
+    return true;
+}
+
+static void project_paths_for_image(const char *image_path, char *raw_out, size_t rsz,
+                                    char *slna_out, size_t ssz) {
+    char dir[PATH_MAX - 300];
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (xdg && *xdg) snprintf(dir, sizeof(dir), "%s/sholuna/projects", xdg);
+    else if (home && *home) snprintf(dir, sizeof(dir), "%s/.local/share/sholuna/projects", home);
+    else snprintf(dir, sizeof(dir), "/tmp/sholuna-projects");
+    g_mkdir_with_parents(dir, 0755);
+
+    const char *base = strrchr(image_path, '/'); base = base ? base + 1 : image_path;
+    char safe[256]; snprintf(safe, sizeof(safe), "%s", base);
+    if (raw_out && rsz > 0) snprintf(raw_out, rsz, "%s/%s.raw.png", dir, safe);
+    if (slna_out && ssz > 0) snprintf(slna_out, ssz, "%s/%s.slna", dir, safe);
+}
+
+bool annot_save_project_for_image(const char *image_path, cairo_surface_t *raw_crop,
+                                  const AnnotList *list, bool beautify, int beautify_preset) {
+    if (!image_path || !*image_path || !raw_crop || !list || list->count == 0) return false;
+    char raw_p[PATH_MAX], slna_p[PATH_MAX];
+    project_paths_for_image(image_path, raw_p, sizeof(raw_p), slna_p, sizeof(slna_p));
+    if (!png_save_surface(raw_crop, raw_p, 1, 96)) return false;
+    return annot_save_sidecar(slna_p, list, raw_p, beautify, beautify_preset);
+}
+
+bool annot_has_project_for_image(const char *image_path) {
+    if (!image_path || !*image_path) return false;
+    char raw_p[PATH_MAX], slna_p[PATH_MAX];
+    project_paths_for_image(image_path, raw_p, sizeof(raw_p), slna_p, sizeof(slna_p));
+    return g_file_test(slna_p, G_FILE_TEST_EXISTS) && g_file_test(raw_p, G_FILE_TEST_EXISTS);
+}
+
+bool annot_load_project_for_image(const char *image_path, cairo_surface_t **out_raw,
+                                  AnnotList *list, bool *beautify, int *beautify_preset) {
+    if (!image_path || !*image_path || !out_raw || !list) return false;
+    *out_raw = NULL;
+    char raw_p[PATH_MAX], slna_p[PATH_MAX], stored_raw[PATH_MAX];
+    project_paths_for_image(image_path, raw_p, sizeof(raw_p), slna_p, sizeof(slna_p));
+    if (!annot_load_sidecar(slna_p, list, stored_raw, sizeof(stored_raw), beautify, beautify_preset))
+        return false;
+    const char *rp = (stored_raw[0] && g_file_test(stored_raw, G_FILE_TEST_EXISTS)) ? stored_raw : raw_p;
+    *out_raw = png_load_file(rp);
+    if (!*out_raw) { annot_clear(list); return false; }
+    return true;
+}

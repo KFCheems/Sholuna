@@ -93,6 +93,9 @@ void config_init_defaults(PixConfig *cfg) {
     cfg->rec_sys_audio = false;
     cfg->rec_mic_audio = false;
     cfg->rec_webcam = false;
+    cfg->rec_hw_accel = true;
+    cfg->watch_thresh_pct = 1.5;
+    cfg->watch_interval_ms = 500;
     cfg->rec_countdown = 0;
     cfg->rec_draw_mouse = true;
     snprintf(cfg->rec_sys_dev, sizeof(cfg->rec_sys_dev), "auto");
@@ -195,7 +198,7 @@ bool config_load(PixConfig *cfg) {
         } else if (strcmp(k, "watermark_text") == 0) {
             snprintf(cfg->watermark_text, sizeof(cfg->watermark_text), "%s", v);
         } else if (strcmp(k, "hidden_tools_mask") == 0) {
-            cfg->hidden_tools_mask = (uint32_t)strtoul(v, NULL, 10);
+            cfg->hidden_tools_mask = (uint64_t)strtoull(v, NULL, 10);
         } else if (strcmp(k, "pin_auto_ocr") == 0) {
             cfg->pin_auto_ocr = parse_bool(v);
         } else if (strcmp(k, "pin_shadow") == 0) {
@@ -225,6 +228,14 @@ bool config_load(PixConfig *cfg) {
             cfg->rec_mic_audio = parse_bool(v);
         } else if (strcmp(k, "rec_webcam") == 0) {
             cfg->rec_webcam = parse_bool(v);
+        } else if (strcmp(k, "rec_hw_accel") == 0) {
+            cfg->rec_hw_accel = parse_bool(v);
+        } else if (strcmp(k, "watch_thresh_pct") == 0) {
+            double wt = atof(v);
+            cfg->watch_thresh_pct = wt < 0.1 ? 0.1 : (wt > 50.0 ? 50.0 : wt);
+        } else if (strcmp(k, "watch_interval_ms") == 0) {
+            int wi = atoi(v);
+            cfg->watch_interval_ms = wi < 200 ? 200 : (wi > 5000 ? 5000 : wi);
         } else if (strcmp(k, "rec_countdown") == 0) {
             int cd = atoi(v);
             cfg->rec_countdown = (cd == 3 || cd == 5) ? cd : 0;
@@ -303,7 +314,7 @@ bool config_save(const PixConfig *cfg) {
         "show_notify=%s\n"
         "show_float_ball=%s\n"
         "delay_sec=%d\n"
-        "hidden_tools_mask=%u\n"
+        "hidden_tools_mask=%llu\n"
         "\n[Beautify]\n"
         "beautify_enabled=%s\n"
         "beautify_preset=%d\n"
@@ -330,6 +341,9 @@ bool config_save(const PixConfig *cfg) {
         "rec_draw_mouse=%s\n"
         "rec_sys_dev=%s\n"
         "rec_mic_dev=%s\n"
+        "rec_hw_accel=%s\n"
+        "watch_thresh_pct=%.2f\n"
+        "watch_interval_ms=%d\n"
         "\n[LongShot]\n"
         "scroll_interval_ms=%d\n"
         "scroll_steps=%d\n"
@@ -363,7 +377,7 @@ bool config_save(const PixConfig *cfg) {
         cfg->show_notify ? "true" : "false",
         cfg->show_float_ball ? "true" : "false",
         cfg->delay_sec,
-        cfg->hidden_tools_mask,
+        (unsigned long long)cfg->hidden_tools_mask,
         cfg->beautify_enabled ? "true" : "false",
         cfg->beautify_preset,
         cfg->beautify_radius,
@@ -387,6 +401,9 @@ bool config_save(const PixConfig *cfg) {
         cfg->rec_draw_mouse ? "true" : "false",
         cfg->rec_sys_dev[0] ? cfg->rec_sys_dev : "auto",
         cfg->rec_mic_dev[0] ? cfg->rec_mic_dev : "auto",
+        cfg->rec_hw_accel ? "true" : "false",
+        cfg->watch_thresh_pct,
+        cfg->watch_interval_ms,
         cfg->scroll_interval_ms,
         cfg->scroll_steps,
         cfg->ai_api_url,
@@ -477,11 +494,15 @@ void history_add(const char *path, int w, int h, int64_t size_bytes) {
     g_app.history[0].mtime = mtime;
     g_app.history_count++;
 
-    if (!g_app.headless_mode) tray_rebuild_menu();
+    if (!g_app.headless_mode) {
+        index_enqueue_async(path);
+        tray_rebuild_menu();
+    }
 }
 
 void history_remove_path(const char *path) {
     if (!path || !*path) return;
+    if (!g_app.headless_mode) index_remove(path);
     for (int i = 0; i < g_app.history_count; i++) {
         if (strcmp(g_app.history[i].path, path) == 0) {
             memmove(&g_app.history[i], &g_app.history[i + 1],

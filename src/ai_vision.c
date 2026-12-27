@@ -1,6 +1,7 @@
 #include "sholuna.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -853,4 +854,408 @@ void ai_table_run_on_surface(cairo_surface_t *surf) {
     job->surf = surface_clone_rgb24(surf);
     sholuna_notify("Sholuna 表格识别", "正在提取表格结构...");
     g_thread_unref(g_thread_new("sholuna-table", table_thread, job));
+}
+
+/* ---- AI Visual Copilot (Multi-Turn Ask AI) & Semantic Redaction ---- */
+char *ai_extract_first_code_block(const char *md) {
+    if (!md) return strdup("");
+    const char *start = strstr(md, "```");
+    if (!start) {
+        const char *s = md;
+        while (*s && isspace((unsigned char)*s)) s++;
+        char *r = strdup(s);
+        size_t l = strlen(r);
+        while (l > 0 && isspace((unsigned char)r[l - 1])) r[--l] = '\0';
+        return r;
+    }
+    const char *nl = strchr(start + 3, '\n');
+    const char *body = nl ? (nl + 1) : (start + 3);
+    const char *end = strstr(body, "```");
+    size_t len = end ? (size_t)(end - body) : strlen(body);
+    while (len > 0 && (body[len - 1] == '\n' || body[len - 1] == '\r')) len--;
+    return g_strndup(body, len);
+}
+
+static char *ai_vision_multiturn_sync(const char *b64_png, const char **roles,
+                                      const char **msgs, int n_msgs, char **out_err) {
+    if (out_err) *out_err = NULL;
+    if (!b64_png || n_msgs <= 0) return NULL;
+    GString *body = g_string_new("{\"model\":");
+    json_esc(body, g_app.cfg.ai_model);
+    g_string_append(body, ",\"temperature\":0.2,\"messages\":[");
+    for (int i = 0; i < n_msgs; i++) {
+        if (i > 0) g_string_append_c(body, ',');
+        g_string_append(body, "{\"role\":");
+        json_esc(body, roles[i]);
+        g_string_append(body, ",\"content\":");
+        if (i == 0 && strcmp(roles[i], "user") == 0) {
+            g_string_append(body, "[{\"type\":\"text\",\"text\":");
+            json_esc(body, msgs[i]);
+            g_string_append(body, "},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,");
+            g_string_append(body, b64_png);
+            g_string_append(body, "\"}}]}");
+        } else {
+            json_esc(body, msgs[i]);
+            g_string_append_c(body, '}');
+        }
+    }
+    g_string_append(body, "]}");
+
+    char tmpl[] = "/tmp/sholuna-ask-XXXXXX.json";
+    int fd = mkstemps(tmpl, 5);
+    if (fd < 0) {
+        g_string_free(body, TRUE);
+        if (out_err) *out_err = strdup("无法创建临时请求文件");
+        return NULL;
+    }
+    size_t off = 0;
+    while (off < body->len) {
+        ssize_t wr = write(fd, body->str + off, body->len - off);
+        if (wr <= 0) break;
+        off += (size_t)wr;
+    }
+    close(fd);
+    g_string_free(body, TRUE);
+
+    char auth_hdr[320] = {0};
+    char data_arg[PATH_MAX + 4];
+    snprintf(data_arg, sizeof(data_arg), "@%s", tmpl);
+    char *argv[16]; int n = 0;
+    argv[n++] = "/usr/bin/curl"; argv[n++] = "-sS"; argv[n++] = "--max-time"; argv[n++] = "90";
+    argv[n++] = "-X"; argv[n++] = "POST";
+    argv[n++] = "-H"; argv[n++] = "Content-Type: application/json";
+    if (g_app.cfg.ai_api_key[0]) {
+        snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", g_app.cfg.ai_api_key);
+        argv[n++] = "-H"; argv[n++] = auth_hdr;
+    }
+    argv[n++] = "--data-binary"; argv[n++] = data_arg;
+    argv[n++] = g_app.cfg.ai_api_url; argv[n] = NULL;
+
+    gchar *out_buf = NULL, *err_buf = NULL;
+    gint status = 0; GError *err = NULL;
+    gboolean ok = g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
+                               &out_buf, &err_buf, &status, &err);
+    unlink(tmpl);
+    if (err) g_error_free(err);
+
+    char *res = NULL;
+    if (ok && status == 0 && out_buf && *out_buf) {
+        res = extract_content_json(out_buf);
+        if (!res && out_err) *out_err = strdup("视觉模型返回无法解析");
+    } else if (out_err) {
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "请求失败 (%s)：%s", g_app.cfg.ai_api_url,
+                 (err_buf && *err_buf) ? err_buf : "请确认服务已启动");
+        *out_err = strdup(msg);
+    }
+    g_free(out_buf); g_free(err_buf);
+    return res;
+}
+
+#define MAX_ASK_TURNS 24
+
+typedef struct {
+    GtkWidget *win, *entry, *btn_send, *btn_presets[5], *lbl_status;
+    GtkTextBuffer *buf;
+    GtkWidget *tv;
+    gchar *b64_png;
+    char *roles[MAX_ASK_TURNS];
+    char *msgs[MAX_ASK_TURNS];
+    int n_msgs;
+    char *last_reply;
+    bool busy;
+    bool alive;
+    int refcount;
+} AskCtx;
+
+static void ask_ctx_unref(AskCtx *ctx) {
+    if (--ctx->refcount > 0) return;
+    g_free(ctx->b64_png);
+    for (int i = 0; i < ctx->n_msgs; i++) { free(ctx->roles[i]); free(ctx->msgs[i]); }
+    free(ctx->last_reply);
+    free(ctx);
+}
+
+static void ask_append(AskCtx *ctx, const char *who, const char *text, const char *tag) {
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(ctx->buf, &end);
+    if (gtk_text_buffer_get_char_count(ctx->buf) > 0)
+        gtk_text_buffer_insert(ctx->buf, &end, "\n\n", -1);
+    gtk_text_buffer_insert_with_tags_by_name(ctx->buf, &end, who, -1, tag, NULL);
+    gtk_text_buffer_insert(ctx->buf, &end, "\n", -1);
+    gtk_text_buffer_insert(ctx->buf, &end, text ? text : "", -1);
+    GtkTextMark *m = gtk_text_buffer_get_insert(ctx->buf);
+    gtk_text_buffer_get_end_iter(ctx->buf, &end);
+    gtk_text_buffer_place_cursor(ctx->buf, &end);
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(ctx->tv), m, 0.0, TRUE, 0.0, 1.0);
+}
+
+typedef struct {
+    AskCtx *ctx;
+    char *reply;
+    char *err;
+    gchar *b64_copy;
+    char *roles[MAX_ASK_TURNS];
+    char *msgs[MAX_ASK_TURNS];
+    int n_msgs;
+} AskJob;
+
+static void ask_set_busy(AskCtx *ctx, bool busy) {
+    ctx->busy = busy;
+    gtk_widget_set_sensitive(ctx->btn_send, !busy);
+    for (int i = 0; i < 5; i++) gtk_widget_set_sensitive(ctx->btn_presets[i], !busy);
+    gtk_label_set_text(GTK_LABEL(ctx->lbl_status), busy ? "思考中..." : "就绪 (Esc 关闭)");
+}
+
+static gboolean ask_done_idle(gpointer d) {
+    AskJob *job = d;
+    AskCtx *ctx = job->ctx;
+    if (ctx->alive) {
+        ask_set_busy(ctx, false);
+        if (job->reply) {
+            if (ctx->n_msgs < MAX_ASK_TURNS) {
+                ctx->roles[ctx->n_msgs] = strdup("assistant");
+                ctx->msgs[ctx->n_msgs] = strdup(job->reply);
+                ctx->n_msgs++;
+            }
+            free(ctx->last_reply);
+            ctx->last_reply = strdup(job->reply);
+            ask_append(ctx, "Sholuna AI:", job->reply, "ai-tag");
+        } else {
+            ask_append(ctx, "错误:", job->err ? job->err : "无回复", "err-tag");
+        }
+    }
+    for (int i = 0; i < job->n_msgs; i++) { free(job->roles[i]); free(job->msgs[i]); }
+    g_free(job->b64_copy);
+    free(job->reply); free(job->err); free(job);
+    ask_ctx_unref(ctx);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer ask_thread_fn(gpointer d) {
+    AskJob *job = d;
+    job->reply = ai_vision_multiturn_sync(job->b64_copy, (const char **)job->roles,
+                                          (const char **)job->msgs, job->n_msgs, &job->err);
+    g_idle_add(ask_done_idle, job);
+    return NULL;
+}
+
+static void ask_send_prompt(AskCtx *ctx, const char *prompt) {
+    if (!ctx || !ctx->alive || ctx->busy || !prompt || !*prompt) return;
+    if (ctx->n_msgs >= MAX_ASK_TURNS - 1) {
+        ask_append(ctx, "提示:", "已达最大对话轮次，请重开窗口。", "err-tag");
+        return;
+    }
+    ctx->roles[ctx->n_msgs] = strdup("user");
+    ctx->msgs[ctx->n_msgs] = strdup(prompt);
+    ctx->n_msgs++;
+    ask_append(ctx, "你:", prompt, "user-tag");
+    ask_set_busy(ctx, true);
+
+    AskJob *job = calloc(1, sizeof(AskJob));
+    ctx->refcount++;
+    job->ctx = ctx;
+    job->b64_copy = g_strdup(ctx->b64_png);
+    job->n_msgs = ctx->n_msgs;
+    for (int i = 0; i < ctx->n_msgs; i++) {
+        job->roles[i] = strdup(ctx->roles[i]);
+        job->msgs[i] = strdup(ctx->msgs[i]);
+    }
+    g_thread_unref(g_thread_new("sholuna-ask", ask_thread_fn, job));
+}
+
+static void on_ask_send(GtkWidget *w, gpointer d) {
+    (void)w; AskCtx *ctx = d;
+    const char *txt = gtk_entry_get_text(GTK_ENTRY(ctx->entry));
+    if (!txt || !*txt) return;
+    char *copy = strdup(txt);
+    gtk_entry_set_text(GTK_ENTRY(ctx->entry), "");
+    ask_send_prompt(ctx, copy);
+    free(copy);
+}
+
+static void on_ask_preset(GtkButton *b, gpointer d) {
+    AskCtx *ctx = d;
+    const char *prompt = (const char *)g_object_get_data(G_OBJECT(b), "prompt");
+    if (prompt) ask_send_prompt(ctx, prompt);
+}
+
+static void on_ask_copy_last(GtkButton *b, gpointer d) {
+    (void)b; AskCtx *ctx = d;
+    if (ctx->last_reply) { clipboard_copy_text(ctx->last_reply); sholuna_notify("Sholuna AI", "已复制最后回复"); }
+}
+static void on_ask_copy_code(GtkButton *b, gpointer d) {
+    (void)b; AskCtx *ctx = d;
+    if (!ctx->last_reply) return;
+    char *code = ai_extract_first_code_block(ctx->last_reply);
+    clipboard_copy_text(code); free(code);
+    sholuna_notify("Sholuna AI", "已提取并复制代码块");
+}
+static void on_ask_pin_md(GtkButton *b, gpointer d) {
+    (void)b; AskCtx *ctx = d;
+    if (ctx->last_reply) pin_create_from_text(ctx->last_reply);
+}
+static void on_ask_destroy(GtkWidget *w, gpointer d) {
+    (void)w; AskCtx *ctx = d;
+    ctx->alive = false;
+    ask_ctx_unref(ctx);
+}
+
+void ai_ask_run_on_surface(cairo_surface_t *surf) {
+    if (!surf) return;
+    size_t png_len = 0;
+    uint8_t *png_buf = png_encode_memory(surf, 2, 96, &png_len);
+    if (!png_buf || png_len == 0) return;
+
+    AskCtx *ctx = calloc(1, sizeof(AskCtx));
+    ctx->b64_png = g_base64_encode(png_buf, png_len);
+    ctx->alive = true;
+    ctx->refcount = 1;
+
+    GdkPixbufLoader *ld = gdk_pixbuf_loader_new();
+    gdk_pixbuf_loader_write(ld, png_buf, png_len, NULL);
+    gdk_pixbuf_loader_close(ld, NULL);
+    GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(ld);
+    GdkPixbuf *thumb = NULL;
+    if (pb) {
+        int pw = gdk_pixbuf_get_width(pb), ph = gdk_pixbuf_get_height(pb);
+        double sc = fmin(160.0 / pw, 92.0 / ph); if (sc > 1.0) sc = 1.0;
+        thumb = gdk_pixbuf_scale_simple(pb, (int)(pw * sc) > 1 ? (int)(pw * sc) : 1,
+                                        (int)(ph * sc) > 1 ? (int)(ph * sc) : 1, GDK_INTERP_BILINEAR);
+    }
+    g_object_unref(ld);
+    free(png_buf);
+
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "Sholuna AI 视觉副驾");
+    gtk_window_set_default_size(GTK_WINDOW(win), 740, 560);
+    gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+    gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    ctx->win = win;
+
+    GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(vb), 12);
+
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    if (thumb) {
+        GtkWidget *im = gtk_image_new_from_pixbuf(thumb);
+        g_object_unref(thumb);
+        gtk_box_pack_start(GTK_BOX(top), im, FALSE, FALSE, 0);
+    }
+    GtkWidget *tvb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    static const struct { const char *lbl; const char *prompt; } PRESETS[5] = {
+        {"提取代码", "请准确提取截图中的全部代码，使用 Markdown 代码块输出，保持缩进原样。"},
+        {"诊断报错", "请诊断截图中的报错或异常原因，并给出简洁可执行的修复步骤。"},
+        {"总结要点", "请用简洁中文要点总结截图中的核心信息。"},
+        {"还原HTML", "请用简洁的 HTML+CSS 还原截图中的界面结构。"},
+        {"深度解读", "请详细解释截图中的内容、逻辑与关键细节。"},
+    };
+    GtkWidget *prow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    for (int i = 0; i < 5; i++) {
+        ctx->btn_presets[i] = gtk_button_new_with_label(PRESETS[i].lbl);
+        g_object_set_data(G_OBJECT(ctx->btn_presets[i]), "prompt", (gpointer)PRESETS[i].prompt);
+        g_signal_connect(ctx->btn_presets[i], "clicked", G_CALLBACK(on_ask_preset), ctx);
+        gtk_box_pack_start(GTK_BOX(prow), ctx->btn_presets[i], FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(tvb), prow, FALSE, FALSE, 0);
+    ctx->lbl_status = gtk_label_new("就绪 · 点击上方快捷指令或输入问题追问 (Esc 关闭)");
+    gtk_widget_set_halign(ctx->lbl_status, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ctx->lbl_status), "sholuna-dim");
+    gtk_box_pack_start(GTK_BOX(tvb), ctx->lbl_status, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top), tvb, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(vb), top, FALSE, FALSE, 0);
+
+    GtkWidget *sc = gtk_scrolled_window_new(NULL, NULL);
+    ctx->tv = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(ctx->tv), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(ctx->tv), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(ctx->tv), 8);
+    gtk_text_view_set_right_margin(GTK_TEXT_VIEW(ctx->tv), 8);
+    ctx->buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ctx->tv));
+    gtk_text_buffer_create_tag(ctx->buf, "user-tag", "foreground", "#38BDF8", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_buffer_create_tag(ctx->buf, "ai-tag", "foreground", "#4ADE80", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_buffer_create_tag(ctx->buf, "err-tag", "foreground", "#F87171", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_container_add(GTK_CONTAINER(sc), ctx->tv);
+    gtk_box_pack_start(GTK_BOX(vb), sc, TRUE, TRUE, 0);
+
+    GtkWidget *ihb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    ctx->entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ctx->entry), "向本地多模态模型提问或继续追问...");
+    ctx->btn_send = gtk_button_new_with_label("发送");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ctx->btn_send), "sholuna-accent");
+    g_signal_connect(ctx->entry, "activate", G_CALLBACK(on_ask_send), ctx);
+    g_signal_connect(ctx->btn_send, "clicked", G_CALLBACK(on_ask_send), ctx);
+    gtk_box_pack_start(GTK_BOX(ihb), ctx->entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(ihb), ctx->btn_send, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vb), ihb, FALSE, FALSE, 0);
+
+    GtkWidget *fhb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *bc = gtk_button_new_with_label("复制最后回复");
+    GtkWidget *bcode = gtk_button_new_with_label("复制代码块");
+    GtkWidget *bpin = gtk_button_new_with_label("贴图为 Markdown 卡片");
+    g_signal_connect(bc, "clicked", G_CALLBACK(on_ask_copy_last), ctx);
+    g_signal_connect(bcode, "clicked", G_CALLBACK(on_ask_copy_code), ctx);
+    g_signal_connect(bpin, "clicked", G_CALLBACK(on_ask_pin_md), ctx);
+    gtk_box_pack_start(GTK_BOX(fhb), bc, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fhb), bcode, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fhb), bpin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vb), fhb, FALSE, FALSE, 0);
+
+    g_signal_connect(win, "key-press-event", G_CALLBACK(win_esc_close), NULL);
+    g_signal_connect(win, "destroy", G_CALLBACK(on_ask_destroy), ctx);
+    gtk_container_add(GTK_CONTAINER(win), vb);
+    gtk_widget_show_all(win);
+    gtk_widget_grab_focus(ctx->entry);
+}
+
+int ai_smart_redact_surface_sync(cairo_surface_t *surf, const OcrWordList *wl,
+                                 Rect *out_rects, int max_rects) {
+    if (!surf || !wl || wl->count == 0 || !out_rects || max_rects <= 0) return 0;
+    GString *lines = g_string_new("");
+    int cur_ln = -1, cur_par = -1;
+    for (int i = 0; i < wl->count; i++) {
+        const OcrWord *w = &wl->words[i];
+        if (i > 0 && (w->par_id != cur_par || w->line_id != cur_ln)) g_string_append_c(lines, '\n');
+        else if (i > 0) g_string_append_c(lines, ' ');
+        g_string_append(lines, w->text);
+        cur_par = w->par_id; cur_ln = w->line_id;
+    }
+    char prompt[8192];
+    snprintf(prompt, sizeof(prompt),
+             "Identify all sensitive PII substrings in this screenshot (person names, usernames, emails, "
+             "phone numbers, IPs, URLs with secrets, API tokens/keys, ID numbers, company/group names, addresses). "
+             "OCR reference:\n%s\n\nOutput ONLY the exact sensitive substrings, one per line, with NO bullets or explanation.",
+             lines->str);
+    g_string_free(lines, TRUE);
+
+    char *err = NULL;
+    char *resp = ai_vision_chat_surface_sync(surf, prompt, &err);
+    free(err);
+    if (!resp || !*resp) { free(resp); return 0; }
+
+    int found = 0;
+    char *sp = NULL;
+    for (char *ln = strtok_r(resp, "\n", &sp); ln && found < max_rects; ln = strtok_r(NULL, "\n", &sp)) {
+        while (*ln == ' ' || *ln == '\t' || *ln == '-' || *ln == '*') ln++;
+        size_t l = strlen(ln);
+        while (l > 0 && (ln[l - 1] == '\r' || ln[l - 1] == ' ' || ln[l - 1] == '\t')) ln[--l] = '\0';
+        if (l < 2) continue;
+
+        /* Match single OCR word or substring overlap */
+        for (int i = 0; i < wl->count && found < max_rects; i++) {
+            const OcrWord *w = &wl->words[i];
+            if (!w->text || strlen(w->text) < 2) continue;
+            if (strcasestr(w->text, ln) || (strlen(w->text) >= 3 && strcasestr(ln, w->text))) {
+                Rect r = { w->x - 2, w->y - 2, w->w + 4, w->h + 4 };
+                bool dup = false;
+                for (int k = 0; k < found; k++) {
+                    if (abs(out_rects[k].x - r.x) < 4 && abs(out_rects[k].y - r.y) < 4) { dup = true; break; }
+                }
+                if (!dup) out_rects[found++] = r;
+            }
+        }
+    }
+    free(resp);
+    return found;
 }

@@ -8,12 +8,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <limits.h>
 #include <cairo.h>
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "4.1.0"
+#define SHOLUNA_VERSION "5.0.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 64
 #define MAX_PINS 64
@@ -88,7 +89,9 @@ typedef enum {
     OVERLAY_TRANSLATE,
     OVERLAY_PIN_LIVE,
     OVERLAY_FORMULA,
-    OVERLAY_TABLE
+    OVERLAY_TABLE,
+    OVERLAY_ASK,
+    OVERLAY_WATCH
 } OverlayMode;
 
 typedef enum {
@@ -185,7 +188,7 @@ typedef struct {
     int beautify_padding;
     bool beautify_transparent;
     char watermark_text[128];
-    uint32_t hidden_tools_mask;
+    uint64_t hidden_tools_mask;
     bool pin_auto_ocr;
     bool pin_shadow;
     char pin_border_hex[16];
@@ -199,6 +202,9 @@ typedef struct {
     bool rec_sys_audio;
     bool rec_mic_audio;
     bool rec_webcam;
+    bool rec_hw_accel;        /* VAAPI H.264 GPU encode auto-probe */
+    double watch_thresh_pct;  /* 0.1..50.0% pixel change trigger */
+    int watch_interval_ms;    /* 200..5000 ms */
     int rec_countdown;        /* 0, 3, 5 */
     bool rec_draw_mouse;      /* x11grab -draw_mouse */
     char rec_sys_dev[192];    /* "auto" or PulseAudio/PipeWire monitor name */
@@ -248,6 +254,7 @@ typedef struct {
     bool overlay_active;
     bool longshot_active;
     bool recorder_active;
+    bool watch_active;
     bool headless_mode;
     char socket_path[PATH_MAX];
     char config_path[PATH_MAX];
@@ -280,6 +287,37 @@ void sholuna_notify(const char *title, const char *body);
 void app_register_own_window(Window w);
 void app_unregister_own_window(Window w);
 bool app_is_own_window(Window w);
+
+/* simd.c */
+bool simd_has_avx2(void);
+uint64_t simd_row_sad_u8_scalar(const uint8_t *a, const uint8_t *b, int len);
+uint64_t simd_row_sad_u8(const uint8_t *a, const uint8_t *b, int len);
+void simd_rgb24_to_gray(const uint8_t *rgb, uint8_t *gray, size_t pixels);
+size_t simd_diff_count_rgb24_scalar(const uint8_t *a, const uint8_t *b, size_t pixels, int thresh);
+size_t simd_diff_count_rgb24(const uint8_t *a, const uint8_t *b, size_t pixels, int thresh);
+
+/* index.c */
+typedef struct {
+    char path[PATH_MAX];
+    char snippet[256];
+    char tags[128];
+    bool starred;
+    int w, h;
+    int64_t mtime;
+} IndexHit;
+
+bool index_init(void);
+bool index_init_at_path(const char *db_path);
+void index_close(void);
+void index_enqueue_async(const char *path);
+bool index_upsert_sync(const char *path, const char *ocr_text, int w, int h, int64_t mtime);
+int index_search(const char *query, bool only_starred, IndexHit *out, int max_n);
+bool index_set_star(const char *path, bool starred);
+bool index_set_tags(const char *path, const char *tags);
+bool index_get_meta(const char *path, bool *starred, char *tags_out, size_t tags_sz);
+void index_remove(const char *path);
+void index_stats(int *total, int *indexed);
+void index_rebuild_all_async(void);
 
 /* actions.c */
 void actions_load(void);
@@ -322,6 +360,7 @@ bool png_save_surface(cairo_surface_t *surf, const char *path, int compression_l
 bool image_save_surface(cairo_surface_t *surf, const char *path, const char *fmt,
                         int quality, int png_level, int dpi);
 bool image_save_multipage_pdf(cairo_surface_t **pages, int count, const char *path, int dpi);
+bool image_save_svg_annotated(cairo_surface_t *base_surf, const AnnotList *list, const char *path);
 uint8_t *png_encode_memory(cairo_surface_t *surf, int compression_level, int dpi, size_t *out_len);
 cairo_surface_t *png_load_file(const char *path);
 void expand_filename_template(char *buf, size_t sz, const char *dir, const char *tpl,
@@ -374,6 +413,15 @@ void annot_render_all(cairo_t *cr, cairo_surface_t *base_surf, const AnnotList *
 cairo_surface_t *annot_bake(cairo_surface_t *base_surf, Rect crop, const AnnotList *list);
 cairo_surface_t *annot_bake_ex(cairo_surface_t *base_surf, Rect crop, const AnnotList *list,
                                bool beautify);
+bool annot_save_sidecar(const char *slna_path, const AnnotList *list, const char *raw_img_path,
+                        bool beautify, int beautify_preset);
+bool annot_load_sidecar(const char *slna_path, AnnotList *list, char *raw_img_out, size_t raw_sz,
+                        bool *beautify, int *beautify_preset);
+bool annot_save_project_for_image(const char *image_path, cairo_surface_t *raw_crop,
+                                  const AnnotList *list, bool beautify, int beautify_preset);
+bool annot_has_project_for_image(const char *image_path);
+bool annot_load_project_for_image(const char *image_path, cairo_surface_t **out_raw,
+                                  AnnotList *list, bool *beautify, int *beautify_preset);
 
 /* ocr.c */
 void ocr_words_init(OcrWordList *list);
@@ -390,12 +438,51 @@ char *formula_latex_to_mathml(const char *latex);
 char *formula_latex_to_pango_preview(const char *latex);
 void ai_formula_run_on_surface(cairo_surface_t *surf);
 void ai_table_run_on_surface(cairo_surface_t *surf);
+void ai_ask_run_on_surface(cairo_surface_t *surf);
+int ai_smart_redact_surface_sync(cairo_surface_t *surf, const OcrWordList *wl,
+                                 Rect *out_rects, int max_rects);
+char *ai_extract_first_code_block(const char *md);
 bool table_export_csv(char ***cells, int rows, int cols, const char *path);
 bool table_export_markdown(char ***cells, int rows, int cols, char **out_md);
 bool table_export_xlsx(char ***cells, int rows, int cols, const char *path);
 
 /* translate.c */
 void translate_run_on_surface(cairo_surface_t *surf, int pin_x, int pin_y);
+
+/* diff.c */
+typedef struct {
+    size_t changed_px;
+    size_t total_px;
+    double diff_pct;
+    Rect bbox;
+} DiffStats;
+
+DiffStats diff_compute_stats(cairo_surface_t *a, cairo_surface_t *b, int thresh);
+cairo_surface_t *diff_render_heatmap(cairo_surface_t *a, cairo_surface_t *b, int thresh,
+                                     DiffStats *out_stats);
+void diff_show_surfaces(cairo_surface_t *a, cairo_surface_t *b,
+                        const char *label_a, const char *label_b);
+bool diff_show_files(const char *path_a, const char *path_b);
+
+/* workspace.c */
+typedef struct {
+    int x, y;
+    double zoom, opacity;
+    int rot_deg;
+    bool flip_h, flip_v;
+    bool has_shadow, locked, thumb_mode, grayscale, invert;
+    int brightness;
+    char group[32];
+} PinWsMeta;
+
+bool workspace_save_named(const char *name);
+bool workspace_load_named(const char *name);
+int workspace_list_names(char out[][64], int max_n);
+bool workspace_delete_named(const char *name);
+
+/* watch.c */
+void watch_start(Rect r);
+void watch_stop_if_active(void);
 
 /* overlay.c */
 typedef struct {
@@ -405,6 +492,7 @@ typedef struct {
 int overlay_get_customizable_tools(const OverlayToolOption **out);
 void overlay_start(OverlayMode mode);
 void overlay_start_delayed(int sec);
+bool overlay_start_reedit(const char *image_path);
 void overlay_cancel(void);
 
 /* hotkey.c */
@@ -450,6 +538,9 @@ bool pin_merge_visible(int mode); /* 0 = horizontal, 1 = vertical, 2 = layout */
 int pin_list_snapshot(PinInfo *out, int max_n);
 void pin_focus_by_id(uint64_t id);
 void pin_close_by_id(uint64_t id);
+bool pin_diff_top_two(void);
+int pin_export_workspace_items(const char *ws_dir, FILE *manifest_fp);
+void pin_create_from_workspace_entry(const char *img_path, const char *slna_path, const PinWsMeta *m);
 int pin_count(void);
 
 /* longshot.c */
@@ -496,6 +587,7 @@ void longshot_start(Rect r);
 
 /* recorder.c */
 int recorder_list_audio_sources(bool monitors, char out[][192], int max_n);
+bool recorder_probe_vaapi(char *dev_out, size_t sz);
 void recorder_start(Rect r);
 void recorder_stop_if_active(void);
 

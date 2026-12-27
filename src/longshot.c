@@ -9,11 +9,7 @@
 #include <X11/extensions/XTest.h>
 
 static void rgb_to_gray(const uint8_t *rgb, uint8_t *gray, int w, int h) {
-    size_t n = (size_t)w * (size_t)h;
-    for (size_t i = 0; i < n; i++) {
-        const uint8_t *p = rgb + i * 3u;
-        gray[i] = (uint8_t)(((unsigned)p[0] * 77u + (unsigned)p[1] * 150u + (unsigned)p[2] * 29u) >> 8);
-    }
+    simd_rgb24_to_gray(rgb, gray, (size_t)w * (size_t)h);
 }
 
 static void transpose_rgb24(const uint8_t *src, int w, int h, uint8_t *dst) {
@@ -305,9 +301,7 @@ static bool pyramid_match_dy(const uint8_t *anchor_rgb, const uint8_t *anchor_gr
                 active++;
                 const uint8_t *r1 = s1 + (size_t)(y + dy) * SIG_BINS;
                 const uint8_t *r2 = s2 + (size_t)y * SIG_BINS;
-                for (int b = 0; b < SIG_BINS; b++) {
-                    diff += (uint64_t)abs((int)r1[b] - (int)r2[b]);
-                }
+                diff += simd_row_sad_u8(r1, r2, SIG_BINS);
             }
             if (active < 16) continue;
             double e = (double)diff / (double)(active * SIG_BINS);

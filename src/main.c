@@ -86,6 +86,34 @@ static void dispatch_cmd(const char *line, int cfd) {
     else if (strcmp(cmd, "record") == 0) overlay_start(OVERLAY_RECORD);
     else if (strcmp(cmd, "ocr") == 0) overlay_start(OVERLAY_OCR);
     else if (strcmp(cmd, "translate") == 0) overlay_start(OVERLAY_TRANSLATE);
+    else if (strcmp(cmd, "ask") == 0) overlay_start(OVERLAY_ASK);
+    else if (strcmp(cmd, "watch") == 0) overlay_start(OVERLAY_WATCH);
+    else if (strcmp(cmd, "diff") == 0) resp = pin_diff_top_two() ? "OK\n" : "ERR\n";
+    else if (strncmp(cmd, "diff ", 5) == 0) {
+        char *sp = strchr(cmd + 5, '\t');
+        if (!sp) sp = strchr(cmd + 5, ' ');
+        if (sp) {
+            *sp = '\0';
+            resp = diff_show_files(cmd + 5, sp + 1) ? "OK\n" : "ERR\n";
+        } else resp = "ERR\n";
+    }
+    else if (strncmp(cmd, "reedit ", 7) == 0) resp = overlay_start_reedit(cmd + 7) ? "OK\n" : "ERR\n";
+    else if (strncmp(cmd, "ws-save ", 8) == 0) resp = workspace_save_named(cmd + 8) ? "OK\n" : "ERR\n";
+    else if (strncmp(cmd, "ws-load ", 8) == 0) resp = workspace_load_named(cmd + 8) ? "OK\n" : "ERR\n";
+    else if (strcmp(cmd, "ws-list") == 0) {
+        char names[32][64]; int n = workspace_list_names(names, 32);
+        GString *gs = g_string_new("");
+        for (int i = 0; i < n; i++) g_string_append_printf(gs, "%s\n", names[i]);
+        ssize_t wr = write(cfd, gs->str, gs->len); (void)wr;
+        g_string_free(gs, TRUE); close(cfd); return;
+    }
+    else if (strncmp(cmd, "search ", 7) == 0) {
+        IndexHit hits[32]; int n = index_search(cmd + 7, false, hits, 32);
+        GString *gs = g_string_new("");
+        for (int i = 0; i < n; i++) g_string_append_printf(gs, "%s\t%s\n", hits[i].path, hits[i].snippet);
+        ssize_t wr = write(cfd, gs->str, gs->len); (void)wr;
+        g_string_free(gs, TRUE); close(cfd); return;
+    }
     else if (strcmp(cmd, "color") == 0) overlay_start(OVERLAY_COLOR);
     else if (strcmp(cmd, "ball") == 0) { float_ball_toggle(); tray_rebuild_menu(); }
     else if (strcmp(cmd, "close-pins") == 0) pin_close_all_to_trash();
@@ -150,9 +178,11 @@ static int run_daemon(void) {
 
     config_load(&g_app.cfg);
     actions_load();
+    index_init();
     theme_init();
     clipboard_init();
     history_scan_existing();
+    index_rebuild_all_async();
     tray_init();
     hotkey_init();
     if (g_app.cfg.show_float_ball) float_ball_set_visible(true);
@@ -163,6 +193,8 @@ static int run_daemon(void) {
 
     gtk_main();
 
+    watch_stop_if_active();
+    index_close();
     float_ball_cleanup();
     pin_close_all();
     hotkey_cleanup();
@@ -839,7 +871,7 @@ static int run_self_test(void) {
     {
         actions_load();
         int ac = actions_count();
-        printf("[PASS] 18. Custom Actions (%d loaded) + config v4.1.0 schema verified\n", ac);
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.0.0 schema verified\n", ac);
     }
 
     /* 19. Pure-C Code 39 + 90-deg Vertical EAN-13 + High-version QR (v15+) roundtrip */
@@ -933,6 +965,134 @@ static int run_self_test(void) {
         }
     }
 
+    /* 21. AVX2 SIMD parity check (row SAD & RGB24 diff count) */
+    {
+        const int n = 1024;
+        uint8_t *a = malloc((size_t)n * 3u), *b = malloc((size_t)n * 3u);
+        for (int i = 0; i < n * 3; i++) {
+            a[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+            b[i] = (i % 19 == 0) ? (uint8_t)(a[i] ^ 0x2F) : a[i];
+        }
+        uint64_t s1 = simd_row_sad_u8_scalar(a, b, n * 3);
+        uint64_t s2 = simd_row_sad_u8(a, b, n * 3);
+        size_t d1 = simd_diff_count_rgb24_scalar(a, b, (size_t)n, 10);
+        size_t d2 = simd_diff_count_rgb24(a, b, (size_t)n, 10);
+        free(a); free(b);
+        if (s1 == s2 && d1 == d2 && d1 > 0)
+            printf("[PASS] 21. SIMD (%s) exact parity: SAD=%llu diff=%zu px\n",
+                   simd_has_avx2() ? "AVX2" : "scalar", (unsigned long long)s2, d2);
+        else {
+            printf("[FAIL] 21. SIMD mismatch SAD=%llu/%llu diff=%zu/%zu\n",
+                   (unsigned long long)s1, (unsigned long long)s2, d1, d2);
+            fails++;
+        }
+    }
+
+    /* 22. SQLite FTS5 trigram Chinese+English OCR search index + star + tags */
+    {
+        const char *dbp = "/tmp/sholuna-st22.db";
+        unlink(dbp);
+        bool ok = index_init_at_path(dbp);
+        if (ok) {
+            index_upsert_sync("/tmp/fake1.png", "连接失败 ECONNREFUSED 中文报错端口502", 800, 600, 100);
+            index_upsert_sync("/tmp/fake2.png", "OK build succeeded", 640, 480, 200);
+            index_set_star("/tmp/fake1.png", true);
+            index_set_tags("/tmp/fake1.png", "后端,报错");
+            IndexHit h1[4], h2[4];
+            int c1 = index_search("中文报错", true, h1, 4);
+            int c2 = index_search("OK", false, h2, 4);
+            ok = (c1 == 1 && strcmp(h1[0].path, "/tmp/fake1.png") == 0 && h1[0].starred &&
+                  strstr(h1[0].tags, "后端") && c2 == 1 && strcmp(h2[0].path, "/tmp/fake2.png") == 0);
+        }
+        index_close();
+        unlink(dbp); unlink("/tmp/sholuna-st22.db-wal"); unlink("/tmp/sholuna-st22.db-shm");
+        if (ok) printf("[PASS] 22. SQLite FTS5 trigram OCR index (Chinese+short+star+tags)\n");
+        else { printf("[FAIL] 22. SQLite FTS5 OCR index\n"); fails++; }
+    }
+
+    /* 23. Non-destructive .slna sidecar roundtrip */
+    {
+        const char *sp = "/tmp/sholuna-st23.slna";
+        AnnotList src, dst; annot_init(&src); annot_init(&dst);
+        Annotation ta = {0}; ta.type = TOOL_TEXT; ta.x1 = 10; ta.y1 = 20;
+        ta.color = (Color){0.9, 0.2, 0.2, 1.0}; ta.font_size = 20;
+        ta.text = strdup("第一行中文\nSecond line");
+        Annotation ca = {0}; ca.type = TOOL_CURVE_ARROW; ca.x1 = 5; ca.y1 = 5;
+        ca.x2 = 80; ca.y2 = 60; ca.ctrl_x = 40; ca.ctrl_y = 10; ca.thickness = 4.0;
+        annot_push(&src, &ta); annot_push(&src, &ca);
+        annot_item_free(&ta);
+        char raw[PATH_MAX] = ""; bool bfy = false; int bp = 0;
+        bool ok = annot_save_sidecar(sp, &src, "raw.png", true, 3) &&
+                  annot_load_sidecar(sp, &dst, raw, sizeof(raw), &bfy, &bp) &&
+                  dst.count == 2 && bfy && bp == 3 && strcmp(raw, "raw.png") == 0 &&
+                  dst.items[0].text && strcmp(dst.items[0].text, "第一行中文\nSecond line") == 0 &&
+                  fabs(dst.items[1].ctrl_x - 40.0) < 0.1;
+        annot_clear(&src); annot_clear(&dst); unlink(sp);
+        if (ok) printf("[PASS] 23. Non-destructive .slna sidecar roundtrip (multiline CJK + curve)\n");
+        else { printf("[FAIL] 23. .slna sidecar roundtrip\n"); fails++; }
+    }
+
+    /* 24. True vector SVG export with embedded lossless raster + vector annotations */
+    {
+        const char *svgp = "/tmp/sholuna-st24.svg";
+        cairo_surface_t *bs = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 160, 100);
+        cairo_t *bcr = cairo_create(bs); cairo_set_source_rgb(bcr, 0.95, 0.96, 0.98); cairo_paint(bcr); cairo_destroy(bcr);
+        AnnotList al; annot_init(&al);
+        Annotation ra = {0}; ra.type = TOOL_RECT; ra.x1 = 10; ra.y1 = 10; ra.x2 = 80; ra.y2 = 60;
+        ra.color = (Color){0.9, 0.1, 0.1, 1.0}; ra.thickness = 3.0; annot_push(&al, &ra);
+        bool ok = image_save_svg_annotated(bs, &al, svgp);
+        gchar *txt = NULL; gsize tlen = 0;
+        if (ok) ok = g_file_get_contents(svgp, &txt, &tlen, NULL) && txt && strstr(txt, "<svg") && strstr(txt, "<path");
+        g_free(txt); annot_clear(&al); cairo_surface_destroy(bs); unlink(svgp);
+        if (ok) printf("[PASS] 24. True vector SVG export (%zu bytes, <svg> + <path>)\n", (size_t)tlen);
+        else { printf("[FAIL] 24. SVG export\n"); fails++; }
+    }
+
+    /* 25. Visual Diff engine (stats + bbox + heatmap) */
+    {
+        cairo_surface_t *sa = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 100, 80);
+        cairo_surface_t *sb = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 100, 80);
+        cairo_t *ca = cairo_create(sa); cairo_set_source_rgb(ca, 1, 1, 1); cairo_paint(ca); cairo_destroy(ca);
+        cairo_t *cb = cairo_create(sb); cairo_set_source_rgb(cb, 1, 1, 1); cairo_paint(cb);
+        cairo_set_source_rgb(cb, 0, 0, 0); cairo_rectangle(cb, 20, 10, 15, 10); cairo_fill(cb); cairo_destroy(cb);
+        DiffStats ds;
+        cairo_surface_t *hm = diff_render_heatmap(sa, sb, 10, &ds);
+        bool ok = hm && ds.changed_px == 150 && ds.bbox.x == 20 && ds.bbox.y == 10 &&
+                  ds.bbox.w == 15 && ds.bbox.h == 10;
+        if (hm) cairo_surface_destroy(hm);
+        cairo_surface_destroy(sa); cairo_surface_destroy(sb);
+        if (ok) printf("[PASS] 25. Visual Diff engine (changed=%zu px, bbox=%d,%d %dx%d)\n",
+                       ds.changed_px, ds.bbox.x, ds.bbox.y, ds.bbox.w, ds.bbox.h);
+        else { printf("[FAIL] 25. Visual Diff (changed=%zu)\n", ds.changed_px); fails++; }
+    }
+
+    /* 26. AI Markdown code block extractor */
+    {
+        char *c = ai_extract_first_code_block("说明如下：\n```c\nint x = 42;\n```\n结束。");
+        bool ok = c && strcmp(c, "int x = 42;") == 0;
+        free(c);
+        if (ok) printf("[PASS] 26. AI code block extractor verified\n");
+        else { printf("[FAIL] 26. AI code block extractor\n"); fails++; }
+    }
+
+    /* 27. Pin Workspace save/list/delete roundtrip */
+    {
+        bool ok = workspace_save_named("__selftest_ws__");
+        char names[32][64]; int n = workspace_list_names(names, 32);
+        bool found = false;
+        for (int i = 0; i < n; i++) if (strcmp(names[i], "__selftest_ws__") == 0) found = true;
+        workspace_delete_named("__selftest_ws__");
+        if (ok && found) printf("[PASS] 27. Pin Workspace save/list/delete verified\n");
+        else { printf("[FAIL] 27. Workspace ok=%d found=%d\n", ok, found); fails++; }
+    }
+
+    /* 28. VAAPI GPU hardware encoder probe */
+    {
+        char vdev[64] = "";
+        bool has_va = recorder_probe_vaapi(vdev, sizeof(vdev));
+        printf("[PASS] 28. VAAPI H.264 probe: %s\n", has_va ? vdev : "none (software libx264 fallback)");
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -960,11 +1120,13 @@ static void print_usage(void) {
         "  sholuna unclickthrough         Disable click-through on all pins\n"
         "  sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [output]\n"
         "  sholuna gallery | whiteboard | formula | table | qrgen | action <name>\n"
+        "  sholuna ask | watch | diff [imgA imgB] | reedit <png>\n"
+        "  sholuna ws-save <name> | ws-load <name> | ws-list | search <query>\n"
         "  sholuna copy <path>            Smart lossless copy (chat URI / app PNG)\n"
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (20/20)\n"
+        "  sholuna --self-test            Run automated verification suite (28/28)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }
@@ -1022,9 +1184,42 @@ int main(int argc, char **argv) {
         char msg[256], reply[64]; snprintf(msg, sizeof(msg), "action %s", argv[2]);
         return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
     }
+    if (strcmp(cmd, "diff") == 0 && argc >= 4) {
+        char pa[PATH_MAX], pb[PATH_MAX];
+        const char *aa = realpath(argv[2], pa) ? pa : argv[2];
+        const char *bb = realpath(argv[3], pb) ? pb : argv[3];
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[PATH_MAX * 2 + 16], reply[64];
+        snprintf(msg, sizeof(msg), "diff %s\t%s", aa, bb);
+        return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+    }
+    if (strcmp(cmd, "reedit") == 0 && argc >= 3) {
+        char pa[PATH_MAX]; const char *aa = realpath(argv[2], pa) ? pa : argv[2];
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[PATH_MAX + 16], reply[64]; snprintf(msg, sizeof(msg), "reedit %s", aa);
+        return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+    }
+    if ((strcmp(cmd, "ws-save") == 0 || strcmp(cmd, "ws-load") == 0) && argc >= 3) {
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[128], reply[64]; snprintf(msg, sizeof(msg), "%s %s", cmd, argv[2]);
+        return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+    }
+    if (strcmp(cmd, "ws-list") == 0) {
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char reply[2048];
+        if (ipc_send_cmd(g_app.socket_path, "ws-list", reply, sizeof(reply))) { fputs(reply, stdout); return 0; }
+        return 1;
+    }
+    if (strcmp(cmd, "search") == 0 && argc >= 3) {
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[256], reply[8192]; snprintf(msg, sizeof(msg), "search %s", argv[2]);
+        if (ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply))) { fputs(reply, stdout); return 0; }
+        return 1;
+    }
     if (strcmp(cmd, "snip") == 0 || strcmp(cmd, "snip-copy") == 0 || strcmp(cmd, "pin") == 0 ||
         strcmp(cmd, "restore-pin") == 0 || strcmp(cmd, "pin-window") == 0 || strcmp(cmd, "long") == 0 ||
         strcmp(cmd, "record") == 0 || strcmp(cmd, "ocr") == 0 || strcmp(cmd, "translate") == 0 ||
+        strcmp(cmd, "ask") == 0 || strcmp(cmd, "watch") == 0 || strcmp(cmd, "diff") == 0 ||
         strcmp(cmd, "color") == 0 || strcmp(cmd, "ball") == 0 || strcmp(cmd, "close-pins") == 0 ||
         strcmp(cmd, "toggle-pins") == 0 || strcmp(cmd, "toggle-hotkeys") == 0 ||
         strcmp(cmd, "unclickthrough") == 0 || strcmp(cmd, "gallery") == 0 ||

@@ -41,7 +41,10 @@ typedef enum {
     BTN_FORMULA,
     BTN_TABLE,
     BTN_TRANSLATE,
+    BTN_AI_ASK,
     BTN_QR,
+    BTN_MEASURE,
+    BTN_WATCH,
     BTN_BEAUTIFY,
     BTN_2X,
     BTN_ACTIONS,
@@ -141,6 +144,10 @@ typedef struct {
     bool has_draft;
     int sel_annot_idx;
     bool polyline_active;
+    bool measure_mode;
+    bool measure_dragging;
+    Pt m_p1, m_p2;
+    char reedit_path[PATH_MAX];
 
     /* Live QR/Barcode detection banner */
     bool qr_found;
@@ -203,7 +210,10 @@ static const struct {
     {BTN_FORMULA,     false, 26, "公式识别 LaTeX (∑)"},
     {BTN_TABLE,       false, 26, "表格识别 Excel/MD (⊞)"},
     {BTN_TRANSLATE,   false, 26, "AI 翻译 (Ctrl+Q)"},
+    {BTN_AI_ASK,      false, 26, "AI 视觉副驾 (Ctrl+K)"},
     {BTN_QR,          false, 26, "识别二维码/条形码 (Q)"},
+    {BTN_MEASURE,     false, 26, "Figma 像素测距 (D)"},
+    {BTN_WATCH,       false, 26, "区域变动监控 (Watch)"},
     {BTN_BEAUTIFY,    false, 26, "美化/套壳 (B 开关 · Shift+B 切预设)"},
     {BTN_2X,          false, 26, "2× 超清放大开关"},
     {BTN_ACTIONS,     false, 26, "执行自定义动作 (Shift+A)"},
@@ -220,7 +230,7 @@ static bool is_draw_tool(ToolType t) {
 
 static bool tb_btn_hidden(ToolbarBtnId id) {
     if (id == BTN_ACTIONS && actions_count() == 0) return true;
-    if (id < 32 && (g_app.cfg.hidden_tools_mask & (1u << (unsigned)id))) return true;
+    if (id < 64 && (g_app.cfg.hidden_tools_mask & (1ULL << (unsigned)id))) return true;
     return false;
 }
 
@@ -241,7 +251,10 @@ static const OverlayToolOption CUSTOM_TOOLS[] = {
     {BTN_FORMULA,     "公式"},
     {BTN_TABLE,       "表格"},
     {BTN_TRANSLATE,   "翻译"},
+    {BTN_AI_ASK,      "AI问答"},
     {BTN_QR,          "扫码"},
+    {BTN_MEASURE,     "测距"},
+    {BTN_WATCH,       "监控"},
     {BTN_BEAUTIFY,    "美化"},
     {BTN_2X,          "2×放大"},
     {BTN_ACTIONS,     "自定义动作"},
@@ -546,7 +559,7 @@ static void layout_toolbar(void) {
         ToolType st = active_style_tool();
         int sb_w = 368;
         if (st == TOOL_TEXT) sb_w = 524;
-        else if (st == TOOL_MOSAIC || st == TOOL_BLUR) sb_w = 542;
+        else if (st == TOOL_MOSAIC || st == TOOL_BLUR) sb_w = 606;
         else if (st == TOOL_LINE || st == TOOL_ARROW || st == TOOL_POLYLINE || st == TOOL_CURVE_ARROW) sb_w = 422;
         else if (st == TOOL_HIGHLIGHTER) sb_w = 398;
         if (sb_w > sw - 12) sb_w = sw - 12;
@@ -649,17 +662,57 @@ static cairo_surface_t *bake_selection_with_shape(bool apply_beautify) {
 static gboolean delayed_longshot_cb(gpointer d) { Rect r = *(Rect *)d; free(d); longshot_start(r); return G_SOURCE_REMOVE; }
 static gboolean delayed_recorder_cb(gpointer d) { Rect r = *(Rect *)d; free(d); recorder_start(r); return G_SOURCE_REMOVE; }
 static gboolean delayed_live_pin_cb(gpointer d) { Rect r = *(Rect *)d; free(d); pin_create_live_region(r); return G_SOURCE_REMOVE; }
+static gboolean delayed_watch_cb(gpointer d) { Rect r = *(Rect *)d; free(d); watch_start(r); return G_SOURCE_REMOVE; }
+
+static void clone_annot_list(const AnnotList *src, AnnotList *dst, double dx, double dy) {
+    annot_init(dst);
+    dst->next_number = src->next_number;
+    for (int i = 0; i < src->count; i++) {
+        Annotation a = src->items[i];
+        a.pts = NULL; a.pt_cap = 0;
+        a.text = src->items[i].text ? strdup(src->items[i].text) : NULL;
+        if (src->items[i].pt_count > 0 && src->items[i].pts) {
+            a.pts = malloc((size_t)src->items[i].pt_count * sizeof(Pt));
+            if (a.pts) {
+                memcpy(a.pts, src->items[i].pts, (size_t)src->items[i].pt_count * sizeof(Pt));
+                a.pt_cap = src->items[i].pt_count;
+            } else a.pt_count = 0;
+        }
+        if (dx != 0.0 || dy != 0.0) annot_translate(&a, dx, dy);
+        dst->items[dst->count++] = a;
+    }
+}
+
+static void save_sidecar_relative(const char *saved_path, cairo_surface_t *raw_crop,
+                                  Rect sel, const AnnotList *list, bool beautify, int bpreset) {
+    if (!saved_path || !*saved_path || !raw_crop || !list || list->count == 0) return;
+    AnnotList rel;
+    clone_annot_list(list, &rel, -(double)sel.x, -(double)sel.y);
+    annot_save_project_for_image(saved_path, raw_crop, &rel, beautify, bpreset);
+    annot_clear(&rel);
+}
 
 static void finish_export(CopyMode mode) {
     commit_text_entry();
     if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
+    Rect sel = g_ov.sel;
+    bool has_ann = g_ov.annots.count > 0;
+    bool bfy = g_ov.beautify;
+    int bp = g_ov.beautify_preset;
+    cairo_surface_t *raw_crop = has_ann ? surface_crop(g_ov.bg, sel) : NULL;
     cairo_surface_t *baked = bake_selection_with_shape(g_ov.beautify);
     bool up = g_ov.upscale_2x;
+    AnnotList acopy; annot_init(&acopy);
+    if (has_ann) clone_annot_list(&g_ov.annots, &acopy, 0, 0);
     close_overlay();
     if (baked) {
-        clipboard_export_surface(baked, mode, up, NULL, 0);
+        char saved[PATH_MAX] = {0};
+        clipboard_export_surface(baked, mode, up, saved, sizeof(saved));
+        if (has_ann && saved[0] && raw_crop) save_sidecar_relative(saved, raw_crop, sel, &acopy, bfy, bp);
         cairo_surface_destroy(baked);
     }
+    if (raw_crop) cairo_surface_destroy(raw_crop);
+    annot_clear(&acopy);
 }
 
 typedef struct { char path[PATH_MAX]; int w, h; } OvActPayload;
@@ -720,37 +773,54 @@ static void finish_quick_save(void) {
     commit_text_entry();
     if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
     g_last_sel = g_ov.sel;
+    Rect sel = g_ov.sel;
+    bool has_ann = g_ov.annots.count > 0;
+    bool bfy = g_ov.beautify;
+    int bp = g_ov.beautify_preset;
+    cairo_surface_t *raw_crop = has_ann ? surface_crop(g_ov.bg, sel) : NULL;
     cairo_surface_t *baked = bake_selection_with_shape(g_ov.beautify);
     bool up = g_ov.upscale_2x;
+    AnnotList acopy; annot_init(&acopy);
+    if (has_ann) clone_annot_list(&g_ov.annots, &acopy, 0, 0);
     close_overlay();
-    if (!baked) return;
+    if (!baked) { if (raw_crop) cairo_surface_destroy(raw_crop); annot_clear(&acopy); return; }
     cairo_surface_t *out = up ? surface_upscale_2x_crisp(baked) : surface_clone_preserve(baked);
     int dpi = up ? 192 : 96;
     cairo_surface_destroy(baked);
-    if (!out) return;
+    if (!out) { if (raw_crop) cairo_surface_destroy(raw_crop); annot_clear(&acopy); return; }
     config_ensure_dirs(&g_app.cfg);
     const char *fmt = g_app.cfg.save_format[0] ? g_app.cfg.save_format : "png";
     char path[PATH_MAX];
     int ow = cairo_image_surface_get_width(out), oh = cairo_image_surface_get_height(out);
     expand_filename_template(path, sizeof(path), g_app.cfg.save_dir, g_app.cfg.filename_tpl, ow, oh, fmt);
     if (image_save_surface(out, path, fmt, g_app.cfg.save_quality, g_app.cfg.png_level, dpi)) {
+        if (has_ann && raw_crop) save_sidecar_relative(path, raw_crop, sel, &acopy, bfy, bp);
         history_add(path, ow, oh, 0);
         sholuna_notify("Sholuna 快速保存", path);
     }
     cairo_surface_destroy(out);
+    if (raw_crop) cairo_surface_destroy(raw_crop);
+    annot_clear(&acopy);
 }
 
 static void finish_save_dialog(void) {
     commit_text_entry();
     if (!g_ov.has_sel || g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
+    Rect sel = g_ov.sel;
+    bool has_ann = g_ov.annots.count > 0;
+    bool bfy = g_ov.beautify;
+    int bp = g_ov.beautify_preset;
+    cairo_surface_t *raw_crop = surface_crop(g_ov.bg, sel);
     cairo_surface_t *baked = bake_selection_with_shape(g_ov.beautify);
     bool up = g_ov.upscale_2x;
+    AnnotList acopy; annot_init(&acopy);
+    if (has_ann) clone_annot_list(&g_ov.annots, &acopy, 0, 0);
     close_overlay();
-    if (!baked) return;
+    if (!baked) { if (raw_crop) cairo_surface_destroy(raw_crop); annot_clear(&acopy); return; }
     cairo_surface_t *out = up ? surface_upscale_2x_crisp(baked) : surface_clone_preserve(baked);
     int dpi = up ? 192 : 96;
     cairo_surface_destroy(baked);
-    if (!out) return;
+    if (!out) { if (raw_crop) cairo_surface_destroy(raw_crop); annot_clear(&acopy); return; }
 
     config_ensure_dirs(&g_app.cfg);
     int ow = cairo_image_surface_get_width(out), oh = cairo_image_surface_get_height(out);
@@ -760,7 +830,7 @@ static void finish_save_dialog(void) {
     char *slash = strrchr(def_path, '/');
 
     GtkWidget *dlg = gtk_file_chooser_dialog_new(
-        "保存截图 (PNG / JPG / WebP / AVIF / BMP / PDF)", NULL, GTK_FILE_CHOOSER_ACTION_SAVE,
+        "保存截图 (PNG / SVG矢量 / JPG / WebP / AVIF / BMP / PDF)", NULL, GTK_FILE_CHOOSER_ACTION_SAVE,
         "取消", GTK_RESPONSE_CANCEL, "保存", GTK_RESPONSE_ACCEPT, NULL);
     gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dlg), TRUE);
     gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), g_app.cfg.save_dir);
@@ -768,6 +838,7 @@ static void finish_save_dialog(void) {
 
     static const struct { const char *name; const char *pat; } flts[] = {
         {"PNG 无损图像 (*.png)", "*.png"},
+        {"SVG 矢量标注工程 (*.svg)", "*.svg"},
         {"JPEG 图像 (*.jpg)", "*.jpg"},
         {"WebP 图像 (*.webp)", "*.webp"},
         {"AVIF 图像 (*.avif)", "*.avif"},
@@ -783,15 +854,30 @@ static void finish_save_dialog(void) {
 
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
         char *chosen = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        if (chosen && image_save_surface(out, chosen, NULL, g_app.cfg.save_quality, g_app.cfg.png_level, dpi)) {
-            history_add(chosen, ow, oh, 0);
-            clipboard_copy_smart_file(chosen);
-            sholuna_notify("Sholuna 已保存", chosen);
+        bool ok = false;
+        if (chosen) {
+            const char *dot = strrchr(chosen, '.');
+            if (dot && strcasecmp(dot, ".svg") == 0 && raw_crop) {
+                AnnotList rel;
+                clone_annot_list(&acopy, &rel, -(double)sel.x, -(double)sel.y);
+                ok = image_save_svg_annotated(raw_crop, &rel, chosen);
+                annot_clear(&rel);
+            } else {
+                ok = image_save_surface(out, chosen, NULL, g_app.cfg.save_quality, g_app.cfg.png_level, dpi);
+                if (ok && has_ann && raw_crop) save_sidecar_relative(chosen, raw_crop, sel, &acopy, bfy, bp);
+            }
+            if (ok) {
+                history_add(chosen, ow, oh, 0);
+                clipboard_copy_smart_file(chosen);
+                sholuna_notify("Sholuna 已保存", chosen);
+            }
         }
         g_free(chosen);
     }
     gtk_widget_destroy(dlg);
     cairo_surface_destroy(out);
+    if (raw_crop) cairo_surface_destroy(raw_crop);
+    annot_clear(&acopy);
 }
 
 static void finish_pin(void) {
@@ -896,6 +982,53 @@ static void finish_translate(void) {
     cairo_surface_t *baked = annot_bake(g_ov.bg, r, &g_ov.annots);
     close_overlay();
     if (baked) { translate_run_on_surface(baked, r.x, r.y); cairo_surface_destroy(baked); }
+}
+
+static void finish_ai_ask(void) {
+    commit_text_entry();
+    if (!g_ov.has_sel || g_ov.sel.w < 8 || g_ov.sel.h < 8) return;
+    cairo_surface_t *baked = annot_bake(g_ov.bg, g_ov.sel, &g_ov.annots);
+    close_overlay();
+    if (baked) { ai_ask_run_on_surface(baked); cairo_surface_destroy(baked); }
+}
+
+static void finish_watch(void) {
+    commit_text_entry();
+    if (!g_ov.has_sel || g_ov.sel.w < 16 || g_ov.sel.h < 16) return;
+    Rect *rp = malloc(sizeof(Rect)); *rp = g_ov.sel;
+    close_overlay();
+    g_timeout_add(90, delayed_watch_cb, rp);
+}
+
+static void run_ai_smart_redact(void) {
+    if (!g_ov.has_sel || g_ov.sel.w < 16 || g_ov.sel.h < 16) return;
+    cairo_surface_t *crop = surface_crop(g_ov.bg, g_ov.sel);
+    if (!crop) return;
+    sholuna_notify("Sholuna AI 脱敏", "正在调用本地视觉模型识别隐私文本...");
+    OcrWordList wl;
+    int masked = 0;
+    if (ocr_extract_words_sync(crop, &wl)) {
+        Rect rects[64];
+        int nr = ai_smart_redact_surface_sync(crop, &wl, rects, 64);
+        for (int i = 0; i < nr; i++) {
+            Annotation a = {0};
+            a.type = TOOL_MOSAIC;
+            a.strength = g_ov.mosaic_strength > 0 ? g_ov.mosaic_strength : 4;
+            a.thickness = 4.0;
+            a.x1 = g_ov.sel.x + rects[i].x;
+            a.y1 = g_ov.sel.y + rects[i].y;
+            a.x2 = a.x1 + rects[i].w;
+            a.y2 = a.y1 + rects[i].h;
+            annot_push(&g_ov.annots, &a);
+            masked++;
+        }
+        ocr_words_free(&wl);
+    }
+    cairo_surface_destroy(crop);
+    char msg[96];
+    snprintf(msg, sizeof(msg), masked > 0 ? "AI 已智能脱敏打码 %d 处隐私字段" : "未识别到需脱敏的敏感字段", masked);
+    sholuna_notify("Sholuna AI 脱敏", msg);
+    gtk_widget_queue_draw(g_ov.area);
 }
 
 static void finish_qr_action(void) {
@@ -1028,6 +1161,18 @@ static void draw_tb_icon(cairo_t *cr, ToolbarBtnId id, double cx, double cy, boo
         case BTN_TRANSLATE:
             cairo_select_font_face(cr, "Noto Sans CJK SC", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
             cairo_set_font_size(cr, 11); cairo_move_to(cr, cx - 5.5, cy + 4); cairo_show_text(cr, "译"); break;
+        case BTN_AI_ASK:
+            cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+            cairo_set_font_size(cr, 9.2); cairo_move_to(cr, cx - 5.5, cy + 3.5); cairo_show_text(cr, "AI"); break;
+        case BTN_MEASURE:
+            cairo_rectangle(cr, cx - 6, cy - 3.5, 12, 7); cairo_stroke(cr);
+            cairo_move_to(cr, cx - 2.5, cy - 3.5); cairo_line_to(cr, cx - 2.5, cy);
+            cairo_move_to(cr, cx + 1, cy - 3.5); cairo_line_to(cr, cx + 1, cy - 1);
+            cairo_move_to(cr, cx + 4, cy - 3.5); cairo_line_to(cr, cx + 4, cy); cairo_stroke(cr); break;
+        case BTN_WATCH:
+            cairo_arc(cr, cx, cy, 5.5, 0, 2 * M_PI); cairo_stroke(cr);
+            cairo_set_source_rgb(cr, 0.14, 0.85, 0.48);
+            cairo_arc(cr, cx, cy, 2.3, 0, 2 * M_PI); cairo_fill(cr); break;
         case BTN_QR:
             cairo_rectangle(cr, cx - 5.5, cy - 5.5, 4, 4); cairo_stroke(cr);
             cairo_rectangle(cr, cx + 1.5, cy - 5.5, 4, 4); cairo_stroke(cr);
@@ -1411,6 +1556,14 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
             pango_layout_set_text(slo, "自动打码", -1);
             int tw2 = 0, th2 = 0; pango_layout_get_pixel_size(slo, &tw2, &th2);
             cairo_move_to(cr, ex + 132 + (68 - tw2) / 2, cy - th2 / 2); pango_cairo_show_layout(cr, slo);
+
+            round_rect_path(cr, ex + 205, cy - 11, 58, 22, 5);
+            cairo_set_source_rgba(cr, 0.52, 0.30, 0.92, 0.90);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            pango_layout_set_text(slo, "AI脱敏", -1);
+            int tw3 = 0, th3 = 0; pango_layout_get_pixel_size(slo, &tw3, &th3);
+            cairo_move_to(cr, ex + 205 + (58 - tw3) / 2, cy - th3 / 2); pango_cairo_show_layout(cr, slo);
         } else if (st == TOOL_TEXT) {
             const char *flbl = strstr(g_ov.font_family, "Serif") ? "衬线" :
                                strstr(g_ov.font_family, "Mono") ? "等宽" : "黑体";
@@ -1437,6 +1590,93 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
         }
         pango_font_description_free(sfd);
         g_object_unref(slo);
+    }
+    cairo_restore(cr);
+}
+
+static int ruler_gcd(int a, int b) {
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b != 0) { int t = a % b; a = b; b = t; }
+    return a > 0 ? a : 1;
+}
+
+static void draw_ruler_pill(cairo_t *cr, double x, double y, const char *txt, double r, double g, double b) {
+    PangoLayout *lo = pango_cairo_create_layout(cr);
+    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 9");
+    pango_layout_set_font_description(lo, fd);
+    pango_layout_set_text(lo, txt, -1);
+    int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
+    double bx = x - (tw + 8) * 0.5, by = y - (th + 4) * 0.5;
+    round_rect_path(cr, bx, by, tw + 8, th + 4, 4);
+    cairo_set_source_rgba(cr, r, g, b, 0.94); cairo_fill(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_move_to(cr, bx + 4, by + 2); pango_cairo_show_layout(cr, lo);
+    pango_font_description_free(fd); g_object_unref(lo);
+}
+
+static void draw_pixel_ruler(cairo_t *cr) {
+    if (!g_ov.measure_mode || !g_ov.bg) return;
+    int sw = g_ov.screen_bounds.w, sh = g_ov.screen_bounds.h;
+    int mx = g_ov.mx, my = g_ov.my;
+    int r0, g0, b0, rr, gg, bb;
+    get_pixel_rgb(g_ov.bg, mx, my, &r0, &g0, &b0);
+
+    int xl = mx, xr = mx, yt = my, yb = my;
+    while (xl > 0) {
+        get_pixel_rgb(g_ov.bg, xl - 1, my, &rr, &gg, &bb);
+        if (abs(rr - r0) + abs(gg - g0) + abs(bb - b0) > 26) break;
+        xl--;
+    }
+    while (xr < sw - 1) {
+        get_pixel_rgb(g_ov.bg, xr + 1, my, &rr, &gg, &bb);
+        if (abs(rr - r0) + abs(gg - g0) + abs(bb - b0) > 26) break;
+        xr++;
+    }
+    while (yt > 0) {
+        get_pixel_rgb(g_ov.bg, mx, yt - 1, &rr, &gg, &bb);
+        if (abs(rr - r0) + abs(gg - g0) + abs(bb - b0) > 26) break;
+        yt--;
+    }
+    while (yb < sh - 1) {
+        get_pixel_rgb(g_ov.bg, mx, yb + 1, &rr, &gg, &bb);
+        if (abs(rr - r0) + abs(gg - g0) + abs(bb - b0) > 26) break;
+        yb++;
+    }
+
+    cairo_save(cr);
+    cairo_set_source_rgb(cr, 1.0, 0.23, 0.42);
+    cairo_set_line_width(cr, 1.6);
+    cairo_move_to(cr, xl, my + 0.5); cairo_line_to(cr, xr, my + 0.5);
+    cairo_move_to(cr, mx + 0.5, yt); cairo_line_to(cr, mx + 0.5, yb);
+    cairo_move_to(cr, xl, my - 5); cairo_line_to(cr, xl, my + 6);
+    cairo_move_to(cr, xr, my - 5); cairo_line_to(cr, xr, my + 6);
+    cairo_move_to(cr, mx - 5, yt); cairo_line_to(cr, mx + 6, yt);
+    cairo_move_to(cr, mx - 5, yb); cairo_line_to(cr, mx + 6, yb);
+    cairo_stroke(cr);
+
+    char buf[128];
+    int dw = xr - xl, dh = yb - yt;
+    if (dw >= 20) { snprintf(buf, sizeof(buf), "%dpx", dw); draw_ruler_pill(cr, (xl + xr) * 0.5, my - 14, buf, 1.0, 0.23, 0.42); }
+    if (dh >= 20) { snprintf(buf, sizeof(buf), "%dpx", dh); draw_ruler_pill(cr, mx + 28, (yt + yb) * 0.5, buf, 1.0, 0.23, 0.42); }
+
+    if (hypot(g_ov.m_p2.x - g_ov.m_p1.x, g_ov.m_p2.y - g_ov.m_p1.y) >= 3.0) {
+        double dx = g_ov.m_p2.x - g_ov.m_p1.x, dy = g_ov.m_p2.y - g_ov.m_p1.y;
+        double len = hypot(dx, dy);
+        double ang = atan2(dy, dx) * 180.0 / M_PI;
+        int ix = (int)fabs(dx), iy = (int)fabs(dy);
+        int g = ruler_gcd(ix > 0 ? ix : 1, iy > 0 ? iy : 1);
+        cairo_set_source_rgb(cr, 0.13, 0.83, 0.93);
+        cairo_set_line_width(cr, 2.0);
+        cairo_move_to(cr, g_ov.m_p1.x, g_ov.m_p1.y);
+        cairo_line_to(cr, g_ov.m_p2.x, g_ov.m_p2.y);
+        cairo_stroke(cr);
+        cairo_arc(cr, g_ov.m_p1.x, g_ov.m_p1.y, 4, 0, 2 * M_PI); cairo_fill(cr);
+        cairo_arc(cr, g_ov.m_p2.x, g_ov.m_p2.y, 4, 0, 2 * M_PI); cairo_fill(cr);
+        snprintf(buf, sizeof(buf), "Δ(%d,%d) · L %.1fpx · %.1f° · %d:%d",
+                 ix, iy, len, ang, ix / g, iy / g);
+        draw_ruler_pill(cr, (g_ov.m_p1.x + g_ov.m_p2.x) * 0.5, (g_ov.m_p1.y + g_ov.m_p2.y) * 0.5 - 16,
+                        buf, 0.06, 0.54, 0.72);
     }
     cairo_restore(cr);
 }
@@ -1582,6 +1822,8 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         else if (g_ov.mode == OVERLAY_FORMULA) snprintf(hint, sizeof(hint), "公式识别：框选数学公式区域 (LaTeX/Typst/MathML)");
         else if (g_ov.mode == OVERLAY_TABLE) snprintf(hint, sizeof(hint), "表格识别：框选表格区域 (Excel/CSV/Markdown)");
         else if (g_ov.mode == OVERLAY_TRANSLATE) snprintf(hint, sizeof(hint), "AI 翻译：框选需要翻译的区域");
+        else if (g_ov.mode == OVERLAY_ASK) snprintf(hint, sizeof(hint), "AI 视觉副驾：框选要提问/提取代码/诊断报错的区域");
+        else if (g_ov.mode == OVERLAY_WATCH) snprintf(hint, sizeof(hint), "区域变动监控：框选要持续监测变化的区域");
         else if (g_ov.mode == OVERLAY_PIN_LIVE) snprintf(hint, sizeof(hint), "动态窗口贴图：框选需要实时镜像的区域");
         else if (g_ov.mode == OVERLAY_SNIP_COPY) snprintf(hint, sizeof(hint), "截屏并直接复制：框选区域或单击窗口后立即复制");
         else if (g_ov.mode == OVERLAY_COLOR) snprintf(hint, sizeof(hint), "取色器：点击/按 C 复制色值 · Shift 切换 HEX/RGB/HSL");
@@ -1607,6 +1849,7 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
 
     draw_qr_banner(cr);
     draw_toolbar_and_subbar(cr);
+    draw_pixel_ruler(cr);
     draw_magnifier(cr);
     return TRUE;
 }
@@ -1663,7 +1906,10 @@ static bool handle_toolbar_click(int mx, int my) {
                     case BTN_FORMULA:     finish_formula(); return true;
                     case BTN_TABLE:       finish_table(); return true;
                     case BTN_TRANSLATE:   finish_translate(); return true;
+                    case BTN_AI_ASK:      finish_ai_ask(); return true;
                     case BTN_QR:          finish_qr_action(); return true;
+                    case BTN_MEASURE:     g_ov.measure_mode = !g_ov.measure_mode; break;
+                    case BTN_WATCH:       finish_watch(); return true;
                     case BTN_BEAUTIFY:    g_ov.beautify = !g_ov.beautify; break;
                     case BTN_2X:          g_ov.upscale_2x = !g_ov.upscale_2x; break;
                     case BTN_ACTIONS:     finish_custom_action_menu(); return true;
@@ -1744,6 +1990,10 @@ static bool handle_toolbar_click(int mx, int my) {
             }
             if (mx >= ex + 132 && mx <= ex + 202 && my >= cy - 12 && my <= cy + 12) {
                 run_auto_mosaic_pii();
+                return true;
+            }
+            if (mx >= ex + 205 && mx <= ex + 264 && my >= cy - 12 && my <= cy + 12) {
+                run_ai_smart_redact();
                 return true;
             }
         } else if (st == TOOL_TEXT) {
@@ -1861,6 +2111,14 @@ static gboolean on_button_press(GtkWidget *w, GdkEventButton *ev, gpointer data)
 
     if (handle_qr_banner_click(mx, my)) return TRUE;
     if (handle_toolbar_click(mx, my)) return TRUE;
+
+    if (g_ov.measure_mode) {
+        g_ov.measure_dragging = true;
+        g_ov.m_p1 = (Pt){mx, my};
+        g_ov.m_p2 = (Pt){mx, my};
+        gtk_widget_queue_draw(g_ov.area);
+        return TRUE;
+    }
 
     /* Commit active text box if user clicked anywhere on canvas outside it */
     if (g_ov.text_active) {
@@ -2071,6 +2329,12 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
     int dmx = mx - g_ov.last_mx, dmy = my - g_ov.last_my;
     g_ov.mx = mx; g_ov.my = my; g_ov.last_mx = mx; g_ov.last_my = my;
 
+    if (g_ov.measure_dragging) {
+        g_ov.m_p2 = (Pt){mx, my};
+        gtk_widget_queue_draw(g_ov.area);
+        return TRUE;
+    }
+
     if (g_ov.drag == DRAG_SELECT) {
         if (g_ov.sel_shape == SEL_SHAPE_FREEHAND && g_ov.lasso_pts) {
             if (g_ov.lasso_count >= g_ov.lasso_cap) {
@@ -2156,6 +2420,12 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
     if (ev->button != 1) return TRUE;
     int mx = (int)ev->x, my = (int)ev->y;
 
+    if (g_ov.measure_dragging) {
+        g_ov.measure_dragging = false;
+        gtk_widget_queue_draw(g_ov.area);
+        return TRUE;
+    }
+
     if (g_ov.drag == DRAG_SELECT) {
         g_ov.drag = DRAG_NONE;
         if (!g_ov.has_sel && g_ov.hover_win.w >= 4 && g_ov.hover_win.h >= 4) {
@@ -2170,6 +2440,8 @@ static gboolean on_button_release(GtkWidget *w, GdkEventButton *ev, gpointer dat
             if (g_ov.mode == OVERLAY_FORMULA) { finish_formula(); return TRUE; }
             if (g_ov.mode == OVERLAY_TABLE) { finish_table(); return TRUE; }
             if (g_ov.mode == OVERLAY_TRANSLATE) { finish_translate(); return TRUE; }
+            if (g_ov.mode == OVERLAY_ASK) { finish_ai_ask(); return TRUE; }
+            if (g_ov.mode == OVERLAY_WATCH) { finish_watch(); return TRUE; }
             if (g_ov.mode == OVERLAY_PIN_LIVE) { finish_live_pin(); return TRUE; }
             run_qr_check();
         }
@@ -2248,6 +2520,11 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         clipboard_copy_text(pos); sholuna_notify("Sholuna 坐标已复制", pos); return TRUE;
     }
     if (!ctrl && !alt && !shift && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
+        if (g_ov.measure_mode && hypot(g_ov.m_p2.x - g_ov.m_p1.x, g_ov.m_p2.y - g_ov.m_p1.y) >= 3.0) {
+            int ix = (int)fabs(g_ov.m_p2.x - g_ov.m_p1.x), iy = (int)fabs(g_ov.m_p2.y - g_ov.m_p1.y);
+            char mb[96]; snprintf(mb, sizeof(mb), "dx=%dpx dy=%dpx dist=%.1fpx", ix, iy, hypot(ix, iy));
+            clipboard_copy_text(mb); sholuna_notify("Sholuna 测距已复制", mb); return TRUE;
+        }
         int r, g, b; get_pixel_rgb(g_ov.bg, g_ov.mx, g_ov.my, &r, &g, &b);
         char cstr[64]; format_color(r, g, b, g_ov.color_fmt, cstr, sizeof(cstr));
         clipboard_copy_text(cstr); sholuna_notify("Sholuna 色值已复制", cstr);
@@ -2305,6 +2582,11 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
     if (ctrl && shift && (kv == GDK_KEY_s || kv == GDK_KEY_S)) { finish_quick_save(); return TRUE; }
     if (ctrl && (kv == GDK_KEY_s || kv == GDK_KEY_S)) { finish_save_dialog(); return TRUE; }
     if (ctrl && (kv == GDK_KEY_q || kv == GDK_KEY_Q)) { finish_translate(); return TRUE; }
+    if (ctrl && (kv == GDK_KEY_k || kv == GDK_KEY_K)) { finish_ai_ask(); return TRUE; }
+    if (!ctrl && !alt && (kv == GDK_KEY_d || kv == GDK_KEY_D) && (g_ov.has_sel || g_ov.measure_mode)) {
+        g_ov.measure_mode = !g_ov.measure_mode;
+        gtk_widget_queue_draw(g_ov.area); return TRUE;
+    }
     if (ctrl && shift && (kv == GDK_KEY_C || kv == GDK_KEY_c)) { finish_export(COPY_MODE_FILE); return TRUE; }
     if (ctrl && alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) { finish_export(COPY_MODE_IMAGE); return TRUE; }
     if (ctrl && (kv == GDK_KEY_c || kv == GDK_KEY_C)) { finish_export(g_app.cfg.copy_mode); return TRUE; }
@@ -2607,4 +2889,98 @@ void overlay_start_delayed(int sec) {
     }
     ctx->win = w;
     g_timeout_add(1000, delay_tick_cb, ctx);
+}
+
+bool overlay_start_reedit(const char *image_path) {
+    if (!image_path || !*image_path) return false;
+    if (g_app.overlay_active || g_app.longshot_active || g_app.recorder_active) return false;
+    cairo_surface_t *raw = NULL;
+    AnnotList loaded; annot_init(&loaded);
+    bool bfy = false; int bp = 0;
+    if (!annot_load_project_for_image(image_path, &raw, &loaded, &bfy, &bp) || !raw) {
+        annot_clear(&loaded);
+        return false;
+    }
+
+    Display *dpy = capture_xdisplay();
+    int sw = dpy ? DisplayWidth(dpy, DefaultScreen(dpy)) : 1920;
+    int sh = dpy ? DisplayHeight(dpy, DefaultScreen(dpy)) : 1080;
+    int rw = cairo_image_surface_get_width(raw);
+    int rh = cairo_image_surface_get_height(raw);
+    int ox = (sw - rw) / 2, oy = (sh - rh) / 2;
+    if (ox < 8) ox = 8;
+    if (oy < 8) oy = 8;
+
+    cairo_surface_t *canvas = cairo_image_surface_create(CAIRO_FORMAT_RGB24, sw, sh);
+    cairo_t *cr = cairo_create(canvas);
+    cairo_set_source_rgb(cr, 0.09, 0.10, 0.14);
+    cairo_paint(cr);
+    cairo_set_source_surface(cr, raw, ox, oy);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(raw);
+
+    memset(&g_ov, 0, sizeof(g_ov));
+    g_ov.mode = OVERLAY_SNIP;
+    g_ov.bg = canvas;
+    g_ov.screen_bounds = (Rect){0, 0, sw, sh};
+    g_ov.sel = (Rect){ox, oy, rw, rh};
+    g_ov.has_sel = true;
+    g_ov.cur_color = PALETTE[0];
+    g_ov.thickness = 4.0;
+    g_ov.font_size = 19;
+    snprintf(g_ov.font_family, sizeof(g_ov.font_family), "Noto Sans CJK SC");
+    g_ov.style_flags = ANNOT_STYLE_BOLD;
+    g_ov.mosaic_strength = 3;
+    g_ov.beautify = bfy;
+    g_ov.beautify_preset = bp;
+    g_ov.tb.hover_idx = -1;
+    g_ov.sel_annot_idx = -1;
+    g_ov.editing_text_idx = -1;
+    g_ov.tool = TOOL_SELECT;
+    snprintf(g_ov.reedit_path, sizeof(g_ov.reedit_path), "%s", image_path);
+    clone_annot_list(&loaded, &g_ov.annots, (double)ox, (double)oy);
+    annot_clear(&loaded);
+
+    g_app.overlay_active = true;
+    g_ov.win = gtk_window_new(GTK_WINDOW_POPUP);
+    gtk_window_set_title(GTK_WINDOW(g_ov.win), "Sholuna Overlay");
+    gtk_window_set_default_size(GTK_WINDOW(g_ov.win), sw, sh);
+    gtk_widget_set_size_request(g_ov.win, sw, sh);
+    gtk_window_move(GTK_WINDOW(g_ov.win), 0, 0);
+
+    g_ov.fixed = gtk_fixed_new();
+    g_ov.area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(g_ov.area, sw, sh);
+    gtk_widget_set_can_focus(g_ov.area, TRUE);
+    gtk_widget_add_events(g_ov.area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                          GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_KEY_PRESS_MASK);
+    g_ov.text_view = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(g_ov.text_view), GTK_WRAP_WORD_CHAR);
+    gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(g_ov.text_view), FALSE);
+    g_signal_connect(g_ov.text_view, "key-press-event", G_CALLBACK(on_text_key_press), NULL);
+    g_signal_connect(gtk_text_view_get_buffer(GTK_TEXT_VIEW(g_ov.text_view)),
+                     "changed", G_CALLBACK(on_text_buf_changed), NULL);
+    gtk_fixed_put(GTK_FIXED(g_ov.fixed), g_ov.area, 0, 0);
+    gtk_fixed_put(GTK_FIXED(g_ov.fixed), g_ov.text_view, 0, 0);
+    gtk_container_add(GTK_CONTAINER(g_ov.win), g_ov.fixed);
+    g_signal_connect(g_ov.area, "draw", G_CALLBACK(on_draw), NULL);
+    g_signal_connect(g_ov.area, "button-press-event", G_CALLBACK(on_button_press), NULL);
+    g_signal_connect(g_ov.area, "button-release-event", G_CALLBACK(on_button_release), NULL);
+    g_signal_connect(g_ov.area, "motion-notify-event", G_CALLBACK(on_motion), NULL);
+    g_signal_connect(g_ov.area, "scroll-event", G_CALLBACK(on_scroll), NULL);
+    g_signal_connect(g_ov.win, "key-press-event", G_CALLBACK(on_key_press), NULL);
+    gtk_widget_show(g_ov.area);
+    gtk_widget_show(g_ov.fixed);
+    gtk_widget_show(g_ov.win);
+    gtk_widget_hide(g_ov.text_view);
+    gdk_display_flush(gdk_display_get_default());
+    GdkWindow *gw = gtk_widget_get_window(g_ov.win);
+    if (gw) { app_register_own_window(GDK_WINDOW_XID(gw)); overlay_set_cursor("default"); }
+    gtk_widget_grab_focus(g_ov.area);
+    if (!overlay_try_grab_kbd()) {
+        g_ov.grab_retries = 0;
+        g_ov.grab_timer_id = g_timeout_add(25, overlay_grab_retry_cb, NULL);
+    }
+    return true;
 }

@@ -24,6 +24,12 @@ static void on_long(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start
 static void on_rec(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_RECORD); }
 static void on_ocr(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_OCR); }
 static void on_tr(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_TRANSLATE); }
+static void on_ask(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_ASK); }
+static void on_watch(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_WATCH); }
+static void on_diff_pins(GtkMenuItem *m, gpointer d) { (void)m;(void)d; pin_diff_top_two(); }
+static void on_ws_load_mi(GtkMenuItem *m, gpointer d) { (void)m; workspace_load_named((const char *)d); }
+static void on_ws_save_def(GtkMenuItem *m, gpointer d) { (void)m;(void)d; workspace_save_named("default"); }
+static void free_ws_closure(gpointer data, GClosure *closure) { (void)closure; g_free(data); }
 static void on_color(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_COLOR); }
 static void on_formula(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_FORMULA); }
 static void on_table(GtkMenuItem *m, gpointer d) { (void)m;(void)d; overlay_start(OVERLAY_TABLE); }
@@ -122,6 +128,9 @@ void tray_rebuild_menu(void) {
     add_hk_menu_item(menu, "公式识别 (LaTeX/Typst)", NULL, G_CALLBACK(on_formula));
     add_hk_menu_item(menu, "表格识别 (Excel/MD)", NULL, G_CALLBACK(on_table));
     add_hk_menu_item(menu, "AI 截图翻译", g_app.cfg.hk_translate, G_CALLBACK(on_tr));
+    add_hk_menu_item(menu, "AI 视觉副驾 (问截图)", NULL, G_CALLBACK(on_ask));
+    add_hk_menu_item(menu, "区域变动监控 (Watch)", NULL, G_CALLBACK(on_watch));
+    add_hk_menu_item(menu, "双贴图视觉对比 (Diff)", NULL, G_CALLBACK(on_diff_pins));
     add_hk_menu_item(menu, "取色器", NULL, G_CALLBACK(on_color));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     add_hk_menu_item(menu, "历史与贴图管理器...", NULL, G_CALLBACK(on_gallery));
@@ -141,6 +150,22 @@ void tray_rebuild_menu(void) {
     gtk_menu_shell_append(GTK_MENU_SHELL(grp_sub), gm2);
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(grp_root), grp_sub);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), grp_root);
+
+    GtkWidget *ws_root = gtk_menu_item_new_with_label("贴图工作区");
+    GtkWidget *ws_sub = gtk_menu_new();
+    GtkWidget *ws_sv = gtk_menu_item_new_with_label("保存当前布局为 default");
+    g_signal_connect(ws_sv, "activate", G_CALLBACK(on_ws_save_def), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(ws_sub), ws_sv);
+    char ws_names[16][64]; int wsn = workspace_list_names(ws_names, 16);
+    if (wsn > 0) gtk_menu_shell_append(GTK_MENU_SHELL(ws_sub), gtk_separator_menu_item_new());
+    for (int i = 0; i < wsn; i++) {
+        char lbl[96]; snprintf(lbl, sizeof(lbl), "恢复：%.63s", ws_names[i]);
+        GtkWidget *wi = gtk_menu_item_new_with_label(lbl);
+        g_signal_connect_data(wi, "activate", G_CALLBACK(on_ws_load_mi), g_strdup(ws_names[i]), free_ws_closure, 0);
+        gtk_menu_shell_append(GTK_MENU_SHELL(ws_sub), wi);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(ws_root), ws_sub);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), ws_root);
     add_hk_menu_item(menu, "显示/隐藏全部贴图", g_app.cfg.hk_toggle_pins, G_CALLBACK(on_toggle_pins));
     add_hk_menu_item(menu, "取消全部鼠标穿透", NULL, G_CALLBACK(on_unclick));
 
@@ -220,10 +245,10 @@ typedef struct {
     GtkWidget *dlg, *e_dir, *c_fmt, *s_qual, *e_tpl, *c_mode, *s_png, *k_auto, *k_not, *k_ball, *s_delay;
     GtkWidget *k_2x, *k_mag, *k_beautify, *c_bpreset, *s_rad, *s_shd, *s_bpad, *e_wm, *k_trans;
     GtkWidget *k_thumb, *k_pocr, *k_pshd, *e_phex, *s_pwid;
-    GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *k_sysa, *k_mica, *k_cam, *k_mouse, *c_cd, *c_sysd, *c_micd, *s_siv;
+    GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *k_sysa, *k_mica, *k_cam, *k_mouse, *k_hw, *c_cd, *c_sysd, *c_micd, *s_siv;
     GtkWidget *e_url, *e_model, *e_key, *e_lang;
     GtkWidget *k_hk_en, *k_hk_fs, *e_hk[HK_COUNT];
-    uint32_t pending_hidden_mask;
+    uint64_t pending_hidden_mask;
 } PrefsUi;
 
 typedef struct { GtkWidget *chks[32]; int ids[32]; int n; } ToolCustCtx;
@@ -249,7 +274,7 @@ static void prefs_tools_cb(GtkButton *b, gpointer d) {
     for (int i = 0; i < n; i++) {
         ctx.ids[i] = opts[i].bit_id;
         ctx.chks[i] = gtk_check_button_new_with_label(opts[i].label);
-        bool vis = !(ui->pending_hidden_mask & (1u << (unsigned)opts[i].bit_id));
+        bool vis = !(ui->pending_hidden_mask & (1ULL << (unsigned)opts[i].bit_id));
         gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ctx.chks[i]), vis);
         gtk_grid_attach(GTK_GRID(g), ctx.chks[i], i % 4, i / 4, 1, 1);
     }
@@ -260,9 +285,9 @@ static void prefs_tools_cb(GtkButton *b, gpointer d) {
     gtk_box_pack_start(GTK_BOX(ca), br, FALSE, FALSE, 4);
     gtk_widget_show_all(dwin);
     if (gtk_dialog_run(GTK_DIALOG(dwin)) == GTK_RESPONSE_ACCEPT) {
-        uint32_t mask = ui->pending_hidden_mask;
+        uint64_t mask = ui->pending_hidden_mask;
         for (int i = 0; i < n; i++) {
-            uint32_t bit = 1u << (unsigned)ctx.ids[i];
+            uint64_t bit = 1ULL << (unsigned)ctx.ids[i];
             if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx.chks[i]))) mask &= ~bit;
             else mask |= bit;
         }
@@ -346,7 +371,7 @@ static GtkWidget *add_row(GtkWidget *page, const char *lbl, GtkWidget *ctrl) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 4.1 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 5.0 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
     gtk_window_set_default_size(GTK_WINDOW(dlg), 740, 560);
     gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
@@ -540,6 +565,19 @@ void tray_show_preferences(void) {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_mouse), g_app.cfg.rec_draw_mouse);
     gtk_box_pack_start(GTK_BOX(p4), ui.k_mouse, FALSE, FALSE, 0);
 
+    ui.k_hw = gtk_check_button_new_with_label("启用 VAAPI GPU 硬件加速编码 (H.264 MP4)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ui.k_hw), g_app.cfg.rec_hw_accel);
+    {
+        char vdev[64] = "";
+        if (recorder_probe_vaapi(vdev, sizeof(vdev))) {
+            char tip[128]; snprintf(tip, sizeof(tip), "已探测到可用硬件编码器：%s", vdev);
+            gtk_widget_set_tooltip_text(ui.k_hw, tip);
+        } else {
+            gtk_widget_set_tooltip_text(ui.k_hw, "未检测到可用 VAAPI 编码器，自动回退 libx264");
+        }
+    }
+    gtk_box_pack_start(GTK_BOX(p4), ui.k_hw, FALSE, FALSE, 0);
+
     ui.c_cd = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_cd), "无 (0s)");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_cd), "3 秒");
@@ -691,6 +729,7 @@ void tray_show_preferences(void) {
         g_app.cfg.rec_mic_audio = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_mica));
         g_app.cfg.rec_webcam = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_cam));
         g_app.cfg.rec_draw_mouse = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_mouse));
+        g_app.cfg.rec_hw_accel = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ui.k_hw));
         int cdi = gtk_combo_box_get_active(GTK_COMBO_BOX(ui.c_cd));
         g_app.cfg.rec_countdown = (cdi == 1) ? 3 : ((cdi == 2) ? 5 : 0);
         gchar *sd = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(ui.c_sysd));
@@ -714,7 +753,7 @@ void tray_show_preferences(void) {
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 4.1", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 5.0", "偏好设置与全局快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -725,7 +764,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 4.1 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 5.0 高清无损截图贴图");
     g_menu = gtk_menu_new();
     g_object_ref_sink(g_menu);
     app_indicator_set_menu(g_ind, GTK_MENU(g_menu));

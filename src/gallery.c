@@ -10,39 +10,76 @@ typedef struct {
     GtkWidget *win;
     GtkWidget *flow;
     GtkWidget *search;
+    GtkWidget *chk_star;
+    GtkWidget *lbl_idx;
     GtkWidget *pin_list_box;
+    GtkWidget *ws_entry;
+    GtkWidget *ws_combo;
     char filter[128];
+    bool only_starred;
 } GalleryState;
 
 static GalleryState g_gal = {0};
 
 static void gal_populate_history(void);
 static void gal_populate_pins(void);
+static void gal_populate_workspaces(void);
+
+static void free_gstr_closure(gpointer data, GClosure *closure) {
+    (void)closure;
+    g_free(data);
+}
 
 static void on_card_copy(GtkButton *b, gpointer d) {
     (void)b;
-    const char *path = (const char *)d;
-    if (clipboard_copy_smart_file(path)) sholuna_notify("Sholuna 已复制", path);
+    if (clipboard_copy_smart_file((const char *)d)) sholuna_notify("Sholuna 已复制", (const char *)d);
 }
-
 static void on_card_pin(GtkButton *b, gpointer d) {
-    (void)b;
-    pin_create_from_file((const char *)d);
-    gal_populate_pins();
+    (void)b; pin_create_from_file((const char *)d); gal_populate_pins();
 }
-
+static void on_card_reedit(GtkButton *b, gpointer d) {
+    (void)b;
+    char *p = strdup((const char *)d);
+    if (g_gal.win) gtk_widget_destroy(g_gal.win);
+    if (!overlay_start_reedit(p)) sholuna_notify("Sholuna 重新编辑", "未找到该图的 .slna 标注工程");
+    free(p);
+}
+static void on_card_star(GtkButton *b, gpointer d) {
+    (void)b;
+    const char *path = (const char *)d;
+    bool st = false; index_get_meta(path, &st, NULL, 0);
+    index_set_star(path, !st);
+    gal_populate_history();
+}
+static void on_card_tags(GtkButton *b, gpointer d) {
+    (void)b;
+    const char *path = (const char *)d;
+    char cur[128] = ""; index_get_meta(path, NULL, cur, sizeof(cur));
+    GtkWidget *dlg = gtk_dialog_new_with_buttons(
+        "编辑标签", GTK_WINDOW(g_gal.win), GTK_DIALOG_MODAL,
+        "取消", GTK_RESPONSE_CANCEL, "保存", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(dlg), "sholuna-dark");
+    GtkWidget *ent = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(ent), "逗号或空格分隔，如 bug,UI,需求");
+    gtk_entry_set_text(GTK_ENTRY(ent), cur);
+    gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dlg))), ent, FALSE, FALSE, 8);
+    gtk_widget_show_all(dlg);
+    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+        index_set_tags(path, gtk_entry_get_text(GTK_ENTRY(ent)));
+        gal_populate_history();
+    }
+    gtk_widget_destroy(dlg);
+}
 static void on_card_open(GtkButton *b, gpointer d) {
     (void)b;
     char *argv[] = { "xdg-open", (char *)d, NULL };
     g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                   NULL, NULL, NULL, NULL);
 }
-
 static void on_card_del(GtkButton *b, gpointer d) {
     (void)b;
-    const char *path = (const char *)d;
-    unlink(path);
-    history_remove_path(path);
+    unlink((const char *)d);
+    history_remove_path((const char *)d);
     gal_populate_history();
 }
 
@@ -55,84 +92,159 @@ static bool ci_contains(const char *hay, const char *ndl) {
     return false;
 }
 
+static void add_history_card(const char *path, int w, int h, int64_t sz_bytes,
+                             bool starred, const char *tags, const char *snippet) {
+    const char *base = strrchr(path, '/'); base = base ? base + 1 : path;
+    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_set_size_request(card, 192, -1);
+    gtk_container_set_border_width(GTK_CONTAINER(card), 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card), "sholuna-hud");
+
+    GtkWidget *img = NULL;
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, 180, 108, TRUE, NULL);
+    if (pb) {
+        img = gtk_image_new_from_pixbuf(pb);
+        g_object_unref(pb);
+    } else {
+        img = gtk_label_new("(SVG/PDF/视频预览)");
+        gtk_widget_set_size_request(img, 180, 108);
+    }
+    gtk_box_pack_start(GTK_BOX(card), img, FALSE, FALSE, 0);
+
+    char sz[32] = "", meta[220];
+    if (sz_bytes > 0) format_size_human(sz_bytes, sz, sizeof(sz));
+    GtkWidget *nl = gtk_label_new(base);
+    gtk_label_set_ellipsize(GTK_LABEL(nl), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_max_width_chars(GTK_LABEL(nl), 28);
+    gtk_widget_set_halign(nl, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(card), nl, FALSE, FALSE, 0);
+
+    snprintf(meta, sizeof(meta), "%d×%d%s%s%s%s",
+             w, h, sz[0] ? " · " : "", sz,
+             (tags && *tags) ? " · 🏷 " : "", (tags && *tags) ? tags : "");
+    GtkWidget *ml = gtk_label_new(meta);
+    gtk_label_set_line_wrap(GTK_LABEL(ml), TRUE);
+    gtk_widget_set_halign(ml, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ml), "sholuna-dim");
+    gtk_box_pack_start(GTK_BOX(card), ml, FALSE, FALSE, 0);
+
+    if (snippet && *snippet && g_gal.filter[0]) {
+        char sline[320];
+        snprintf(sline, sizeof(sline), "OCR: %s", snippet);
+        GtkWidget *sl = gtk_label_new(sline);
+        gtk_label_set_line_wrap(GTK_LABEL(sl), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(sl), 24);
+        gtk_widget_set_halign(sl, GTK_ALIGN_START);
+        gtk_style_context_add_class(gtk_widget_get_style_context(sl), "sholuna-dim");
+        gtk_box_pack_start(GTK_BOX(card), sl, FALSE, FALSE, 0);
+    }
+
+    GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    GtkWidget *bc = gtk_button_new_with_label("复制");
+    GtkWidget *bp = gtk_button_new_with_label("贴图");
+    GtkWidget *bs = gtk_button_new_with_label(starred ? "★" : "☆");
+    GtkWidget *bt = gtk_button_new_with_label("标");
+    GtkWidget *bo = gtk_button_new_with_label("开");
+    GtkWidget *bd = gtk_button_new_with_label("删");
+    g_signal_connect_data(bc, "clicked", G_CALLBACK(on_card_copy), g_strdup(path), free_gstr_closure, 0);
+    g_signal_connect_data(bp, "clicked", G_CALLBACK(on_card_pin), g_strdup(path), free_gstr_closure, 0);
+    g_signal_connect_data(bs, "clicked", G_CALLBACK(on_card_star), g_strdup(path), free_gstr_closure, 0);
+    g_signal_connect_data(bt, "clicked", G_CALLBACK(on_card_tags), g_strdup(path), free_gstr_closure, 0);
+    g_signal_connect_data(bo, "clicked", G_CALLBACK(on_card_open), g_strdup(path), free_gstr_closure, 0);
+    g_signal_connect_data(bd, "clicked", G_CALLBACK(on_card_del), g_strdup(path), free_gstr_closure, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bc, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bp, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bs, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bt, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bo, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bd, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), hb, FALSE, FALSE, 0);
+
+    if (annot_has_project_for_image(path)) {
+        GtkWidget *bre = gtk_button_new_with_label("↻ 重新编辑矢量标注 (.slna)");
+        gtk_style_context_add_class(gtk_widget_get_style_context(bre), "sholuna-accent");
+        g_signal_connect_data(bre, "clicked", G_CALLBACK(on_card_reedit), g_strdup(path), free_gstr_closure, 0);
+        gtk_box_pack_start(GTK_BOX(card), bre, FALSE, FALSE, 0);
+    }
+
+    gtk_widget_set_valign(card, GTK_ALIGN_START);
+    gtk_widget_set_halign(card, GTK_ALIGN_START);
+    gtk_flow_box_insert(GTK_FLOW_BOX(g_gal.flow), card, -1);
+}
+
 static void gal_populate_history(void) {
     if (!g_gal.flow) return;
     GList *ch = gtk_container_get_children(GTK_CONTAINER(g_gal.flow));
     for (GList *it = ch; it; it = it->next) gtk_widget_destroy(GTK_WIDGET(it->data));
     g_list_free(ch);
 
-    for (int i = 0; i < g_app.history_count; i++) {
-        HistoryItem *hi = &g_app.history[i];
-        const char *base = strrchr(hi->path, '/'); base = base ? base + 1 : hi->path;
-        if (!ci_contains(base, g_gal.filter)) continue;
+    if (g_gal.lbl_idx) {
+        int tot = 0, idxd = 0; index_stats(&tot, &idxd);
+        char ib[64]; snprintf(ib, sizeof(ib), "OCR索引 %d/%d", idxd, tot);
+        gtk_label_set_text(GTK_LABEL(g_gal.lbl_idx), ib);
+    }
 
-        GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
-        gtk_widget_set_size_request(card, 180, -1);
-        gtk_container_set_border_width(GTK_CONTAINER(card), 6);
-        gtk_style_context_add_class(gtk_widget_get_style_context(card), "sholuna-hud");
-
-        GtkWidget *img = NULL;
-        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(hi->path, 168, 108, TRUE, NULL);
-        if (pb) {
-            img = gtk_image_new_from_pixbuf(pb);
-            g_object_unref(pb);
-        } else {
-            img = gtk_label_new("(PDF/视频预览)");
-            gtk_widget_set_size_request(img, 168, 108);
+    if (g_gal.filter[0] || g_gal.only_starred) {
+        IndexHit hits[64];
+        int nh = index_search(g_gal.filter, g_gal.only_starred, hits, 64);
+        for (int i = 0; i < nh; i++) {
+            add_history_card(hits[i].path, hits[i].w, hits[i].h, 0,
+                             hits[i].starred, hits[i].tags, hits[i].snippet);
         }
-        gtk_box_pack_start(GTK_BOX(card), img, FALSE, FALSE, 0);
-
-        char sz[32], meta[160];
-        format_size_human(hi->size_bytes, sz, sizeof(sz));
-        snprintf(meta, sizeof(meta), "%.22s\n%d×%d · %s", base, hi->w, hi->h, sz);
-        GtkWidget *ml = gtk_label_new(meta);
-        gtk_label_set_line_wrap(GTK_LABEL(ml), TRUE);
-        gtk_widget_set_halign(ml, GTK_ALIGN_START);
-        gtk_box_pack_start(GTK_BOX(card), ml, FALSE, FALSE, 0);
-
-        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
-        GtkWidget *bc = gtk_button_new_with_label("复制");
-        GtkWidget *bp = gtk_button_new_with_label("贴图");
-        GtkWidget *bo = gtk_button_new_with_label("开");
-        GtkWidget *bd = gtk_button_new_with_label("删");
-        g_signal_connect(bc, "clicked", G_CALLBACK(on_card_copy), hi->path);
-        g_signal_connect(bp, "clicked", G_CALLBACK(on_card_pin), hi->path);
-        g_signal_connect(bo, "clicked", G_CALLBACK(on_card_open), hi->path);
-        g_signal_connect(bd, "clicked", G_CALLBACK(on_card_del), hi->path);
-        gtk_box_pack_start(GTK_BOX(hb), bc, TRUE, TRUE, 0);
-        gtk_box_pack_start(GTK_BOX(hb), bp, TRUE, TRUE, 0);
-        gtk_box_pack_start(GTK_BOX(hb), bo, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(hb), bd, FALSE, FALSE, 0);
-        gtk_box_pack_start(GTK_BOX(card), hb, FALSE, FALSE, 0);
-        gtk_widget_set_valign(card, GTK_ALIGN_START);
-        gtk_widget_set_halign(card, GTK_ALIGN_START);
-
-        gtk_flow_box_insert(GTK_FLOW_BOX(g_gal.flow), card, -1);
+        /* Also include filename matches from memory if not yet OCR-indexed */
+        if (!g_gal.only_starred) {
+            for (int i = 0; i < g_app.history_count; i++) {
+                HistoryItem *hi = &g_app.history[i];
+                const char *base = strrchr(hi->path, '/'); base = base ? base + 1 : hi->path;
+                if (!ci_contains(base, g_gal.filter)) continue;
+                bool dup = false;
+                for (int k = 0; k < nh; k++) if (strcmp(hits[k].path, hi->path) == 0) { dup = true; break; }
+                if (!dup) {
+                    bool st = false; char tg[128] = "";
+                    index_get_meta(hi->path, &st, tg, sizeof(tg));
+                    add_history_card(hi->path, hi->w, hi->h, hi->size_bytes, st, tg, "");
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < g_app.history_count; i++) {
+            HistoryItem *hi = &g_app.history[i];
+            bool st = false; char tg[128] = "";
+            index_get_meta(hi->path, &st, tg, sizeof(tg));
+            add_history_card(hi->path, hi->w, hi->h, hi->size_bytes, st, tg, "");
+        }
     }
     gtk_widget_show_all(g_gal.flow);
 }
 
-static void on_pin_focus(GtkButton *b, gpointer d) {
-    (void)b;
-    pin_focus_by_id((uint64_t)(uintptr_t)d);
-}
-static void on_pin_close_one(GtkButton *b, gpointer d) {
-    (void)b;
-    pin_close_by_id((uint64_t)(uintptr_t)d);
-    gal_populate_pins();
-}
-static void on_grp_toggle(GtkButton *b, gpointer d) {
-    (void)b;
-    pin_group_toggle((const char *)d);
-}
+static void on_pin_focus(GtkButton *b, gpointer d) { (void)b; pin_focus_by_id((uint64_t)(uintptr_t)d); }
+static void on_pin_close_one(GtkButton *b, gpointer d) { (void)b; pin_close_by_id((uint64_t)(uintptr_t)d); gal_populate_pins(); }
+static void on_grp_toggle(GtkButton *b, gpointer d) { (void)b; pin_group_toggle((const char *)d); }
 static void on_gal_wb(GtkButton *b, gpointer d) { (void)b; (void)d; pin_create_whiteboard(800, 520); gal_populate_pins(); }
 static void on_gal_merge(GtkButton *b, gpointer d) { (void)b; (void)d; pin_merge_visible(0); gal_populate_pins(); }
+static void on_gal_diff(GtkButton *b, gpointer d) { (void)b; (void)d; pin_diff_top_two(); }
 static void on_gal_thumb(GtkButton *b, gpointer d) { (void)b; pin_all_thumbnail(GPOINTER_TO_INT(d) != 0); gal_populate_pins(); }
 static void on_gal_restore(GtkButton *b, gpointer d) { (void)b; (void)d; pin_restore_last(); gal_populate_pins(); }
 
-static void free_gstr_closure(gpointer data, GClosure *closure) {
-    (void)closure;
-    g_free(data);
+static void gal_populate_workspaces(void) {
+    if (!g_gal.ws_combo) return;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(g_gal.ws_combo));
+    char names[32][64];
+    int n = workspace_list_names(names, 32);
+    for (int i = 0; i < n; i++) gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_gal.ws_combo), names[i]);
+    if (n > 0) gtk_combo_box_set_active(GTK_COMBO_BOX(g_gal.ws_combo), 0);
+}
+static void on_ws_save(GtkButton *b, gpointer d) {
+    (void)b; (void)d;
+    const char *nm = gtk_entry_get_text(GTK_ENTRY(g_gal.ws_entry));
+    if (!nm || !*nm) nm = "default";
+    workspace_save_named(nm);
+    gal_populate_workspaces();
+}
+static void on_ws_load(GtkButton *b, gpointer d) {
+    (void)b; (void)d;
+    gchar *nm = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_gal.ws_combo));
+    if (nm) { workspace_load_named(nm); g_free(nm); gal_populate_pins(); }
 }
 
 static void gal_populate_pins(void) {
@@ -144,12 +256,11 @@ static void gal_populate_pins(void) {
     PinInfo infos[MAX_PINS];
     int n = pin_list_snapshot(infos, MAX_PINS);
     if (n == 0) {
-        GtkWidget *empty = gtk_label_new("(当前无活跃贴图 — 可新建白板贴图或还原回收站)");
+        GtkWidget *empty = gtk_label_new("(当前无活跃贴图 — 可新建白板贴图、还原回收站或恢复工作区)");
         gtk_box_pack_start(GTK_BOX(g_gal.pin_list_box), empty, FALSE, FALSE, 16);
         gtk_widget_show_all(g_gal.pin_list_box);
         return;
     }
-
     for (int i = 0; i < n; i++) {
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
         gtk_container_set_border_width(GTK_CONTAINER(row), 6);
@@ -164,8 +275,7 @@ static void gal_populate_pins(void) {
         GtkWidget *bg = gtk_button_new_with_label("切换此组显隐");
         GtkWidget *bf = gtk_button_new_with_label("定位");
         GtkWidget *bc = gtk_button_new_with_label("关闭");
-        g_signal_connect_data(bg, "clicked", G_CALLBACK(on_grp_toggle), g_strdup(infos[i].group),
-                              free_gstr_closure, 0);
+        g_signal_connect_data(bg, "clicked", G_CALLBACK(on_grp_toggle), g_strdup(infos[i].group), free_gstr_closure, 0);
         g_signal_connect(bf, "clicked", G_CALLBACK(on_pin_focus), (gpointer)(uintptr_t)infos[i].id);
         g_signal_connect(bc, "clicked", G_CALLBACK(on_pin_close_one), (gpointer)(uintptr_t)infos[i].id);
         gtk_box_pack_start(GTK_BOX(row), l, TRUE, TRUE, 0);
@@ -182,43 +292,35 @@ static void on_search_changed(GtkSearchEntry *se, gpointer d) {
     snprintf(g_gal.filter, sizeof(g_gal.filter), "%s", gtk_entry_get_text(GTK_ENTRY(se)));
     gal_populate_history();
 }
-
-static void on_gal_refresh(GtkButton *b, gpointer d) {
-    (void)b; (void)d;
-    history_scan_existing();
+static void on_star_filter(GtkToggleButton *tb, gpointer d) {
+    (void)d; g_gal.only_starred = gtk_toggle_button_get_active(tb); gal_populate_history();
+}
+static void on_gal_reindex(GtkButton *b, gpointer d) {
+    (void)b; (void)d; index_rebuild_all_async();
+    sholuna_notify("Sholuna OCR 索引", "已在后台异步重建全部截图全文索引");
     gal_populate_history();
-    gal_populate_pins();
 }
-
-static void on_gal_destroy(GtkWidget *w, gpointer d) {
-    (void)w; (void)d;
-    memset(&g_gal, 0, sizeof(g_gal));
+static void on_gal_refresh(GtkButton *b, gpointer d) {
+    (void)b; (void)d; history_scan_existing(); gal_populate_history(); gal_populate_pins(); gal_populate_workspaces();
 }
-
+static void on_gal_destroy(GtkWidget *w, gpointer d) { (void)w; (void)d; memset(&g_gal, 0, sizeof(g_gal)); }
 static gboolean on_gal_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
-    (void)d;
-    if (ev->keyval == GDK_KEY_Escape) { gtk_widget_destroy(w); return TRUE; }
-    return FALSE;
+    (void)d; if (ev->keyval == GDK_KEY_Escape) { gtk_widget_destroy(w); return TRUE; } return FALSE;
 }
-
 static gboolean on_gal_delete(GtkWidget *w, GdkEvent *ev, gpointer d) {
-    (void)ev; (void)d;
-    gtk_widget_destroy(w);
-    return TRUE;
+    (void)ev; (void)d; gtk_widget_destroy(w); return TRUE;
 }
 
 void gallery_show_window(void) {
     if (g_gal.win) {
-        gal_populate_history();
-        gal_populate_pins();
-        gtk_window_present(GTK_WINDOW(g_gal.win));
-        return;
+        gal_populate_history(); gal_populate_pins(); gal_populate_workspaces();
+        gtk_window_present(GTK_WINDOW(g_gal.win)); return;
     }
     history_scan_existing();
 
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Sholuna 截图历史与贴图管理器");
-    gtk_window_set_default_size(GTK_WINDOW(win), 860, 560);
+    gtk_window_set_default_size(GTK_WINDOW(win), 880, 580);
     gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
     gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
     g_signal_connect(win, "destroy", G_CALLBACK(on_gal_destroy), NULL);
@@ -229,17 +331,26 @@ void gallery_show_window(void) {
     GtkWidget *nb = gtk_notebook_new();
     gtk_container_add(GTK_CONTAINER(win), nb);
 
-    /* Tab 1: History Gallery */
+    /* Tab 1: FTS5 Full-Text History Gallery */
     GtkWidget *t1 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(t1), 10);
-    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     g_gal.search = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(g_gal.search), "搜索文件名...");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(g_gal.search), "搜文件名 / 标签 / 图中任意 OCR 文字 (SQLite FTS5)...");
     g_signal_connect(g_gal.search, "search-changed", G_CALLBACK(on_search_changed), NULL);
+    g_gal.chk_star = gtk_toggle_button_new_with_label("★ 收藏");
+    g_signal_connect(g_gal.chk_star, "toggled", G_CALLBACK(on_star_filter), NULL);
+    GtkWidget *bix = gtk_button_new_with_label("重建索引");
+    g_signal_connect(bix, "clicked", G_CALLBACK(on_gal_reindex), NULL);
     GtkWidget *br = gtk_button_new_with_label("刷新");
     g_signal_connect(br, "clicked", G_CALLBACK(on_gal_refresh), NULL);
+    g_gal.lbl_idx = gtk_label_new("");
+    gtk_style_context_add_class(gtk_widget_get_style_context(g_gal.lbl_idx), "sholuna-dim");
     gtk_box_pack_start(GTK_BOX(top), g_gal.search, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(top), g_gal.chk_star, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top), bix, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(top), br, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top), g_gal.lbl_idx, FALSE, FALSE, 2);
     gtk_box_pack_start(GTK_BOX(t1), top, FALSE, FALSE, 0);
 
     GtkWidget *sc1 = gtk_scrolled_window_new(NULL, NULL);
@@ -248,41 +359,60 @@ void gallery_show_window(void) {
     gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(g_gal.flow), 4);
     gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(g_gal.flow), FALSE);
     gtk_widget_set_valign(g_gal.flow, GTK_ALIGN_START);
-    gtk_widget_set_halign(g_gal.flow, GTK_ALIGN_START);
+    gtk_widget_set_halign(g_gal.flow, GTK_ALIGN_FILL);
     gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(g_gal.flow), 8);
     gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(g_gal.flow), 8);
     gtk_container_add(GTK_CONTAINER(sc1), g_gal.flow);
     gtk_box_pack_start(GTK_BOX(t1), sc1, TRUE, TRUE, 0);
-    gtk_notebook_append_page(GTK_NOTEBOOK(nb), t1, gtk_label_new("截图历史"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(nb), t1, gtk_label_new("截图历史 (FTS5)"));
 
-    /* Tab 2: Active Pins & Groups */
+    /* Tab 2: Active Pins, Diff & Workspaces */
     GtkWidget *t2 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(t2), 10);
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget *bw = gtk_button_new_with_label("+ 新建白板贴图");
-    GtkWidget *bm = gtk_button_new_with_label("合并可见贴图");
+    GtkWidget *bw = gtk_button_new_with_label("+ 新建白板");
+    GtkWidget *bm = gtk_button_new_with_label("合并可见");
+    GtkWidget *bdf = gtk_button_new_with_label("视觉Diff对比");
     GtkWidget *bt = gtk_button_new_with_label("全部缩略图");
     GtkWidget *be = gtk_button_new_with_label("展开全部");
     GtkWidget *bre = gtk_button_new_with_label("还原回收站");
     g_signal_connect(bw, "clicked", G_CALLBACK(on_gal_wb), NULL);
     g_signal_connect(bm, "clicked", G_CALLBACK(on_gal_merge), NULL);
+    g_signal_connect(bdf, "clicked", G_CALLBACK(on_gal_diff), NULL);
     g_signal_connect(bt, "clicked", G_CALLBACK(on_gal_thumb), GINT_TO_POINTER(1));
     g_signal_connect(be, "clicked", G_CALLBACK(on_gal_thumb), GINT_TO_POINTER(0));
     g_signal_connect(bre, "clicked", G_CALLBACK(on_gal_restore), NULL);
     gtk_box_pack_start(GTK_BOX(bar), bw, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bm, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), bdf, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bt, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), be, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), bre, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(t2), bar, FALSE, FALSE, 0);
 
+    GtkWidget *wbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    g_gal.ws_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(g_gal.ws_entry), "工作区名称 (如 ui-review)");
+    GtkWidget *bws = gtk_button_new_with_label("保存工作区");
+    gtk_style_context_add_class(gtk_widget_get_style_context(bws), "sholuna-accent");
+    g_gal.ws_combo = gtk_combo_box_text_new();
+    GtkWidget *bwl = gtk_button_new_with_label("恢复工作区");
+    g_signal_connect(bws, "clicked", G_CALLBACK(on_ws_save), NULL);
+    g_signal_connect(bwl, "clicked", G_CALLBACK(on_ws_load), NULL);
+    gtk_box_pack_start(GTK_BOX(wbar), g_gal.ws_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(wbar), bws, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wbar), g_gal.ws_combo, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(wbar), bwl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(t2), wbar, FALSE, FALSE, 0);
+
     GtkWidget *sc2 = gtk_scrolled_window_new(NULL, NULL);
     g_gal.pin_list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_container_add(GTK_CONTAINER(sc2), g_gal.pin_list_box);
     gtk_box_pack_start(GTK_BOX(t2), sc2, TRUE, TRUE, 0);
-    gtk_notebook_append_page(GTK_NOTEBOOK(nb), t2, gtk_label_new("贴图与分组"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(nb), t2, gtk_label_new("贴图 / Diff / 工作区"));
 
     gal_populate_history();
     gal_populate_pins();
+    gal_populate_workspaces();
     gtk_widget_show_all(win);
 }

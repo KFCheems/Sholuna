@@ -1,6 +1,7 @@
 #include "sholuna.h"
 
 #include <cairo-pdf.h>
+#include <cairo-svg.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <math.h>
 #include <pango/pangocairo.h>
@@ -653,7 +654,31 @@ static const char *detect_fmt_from_ext(const char *path) {
     if (strcasecmp(dot, ".avif") == 0) return "avif";
     if (strcasecmp(dot, ".bmp") == 0) return "bmp";
     if (strcasecmp(dot, ".pdf") == 0) return "pdf";
+    if (strcasecmp(dot, ".svg") == 0) return "svg";
     return "png";
+}
+
+bool image_save_svg_annotated(cairo_surface_t *base_surf, const AnnotList *list, const char *path) {
+    if (!base_surf || !path || !*path) return false;
+    int w = cairo_image_surface_get_width(base_surf);
+    int h = cairo_image_surface_get_height(base_surf);
+    if (w <= 0 || h <= 0) return false;
+    cairo_surface_t *svg = cairo_svg_surface_create(path, (double)w, (double)h);
+    if (cairo_surface_status(svg) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(svg);
+        return false;
+    }
+    cairo_t *cr = cairo_create(svg);
+    cairo_set_source_surface(cr, base_surf, 0, 0);
+    cairo_paint(cr);
+    if (list && list->count > 0) {
+        annot_render_all(cr, base_surf, list, 0.0, 0.0);
+    }
+    cairo_destroy(cr);
+    cairo_status_t st = cairo_surface_status(svg);
+    cairo_surface_finish(svg);
+    cairo_surface_destroy(svg);
+    return st == CAIRO_STATUS_SUCCESS;
 }
 
 bool image_save_multipage_pdf(cairo_surface_t **pages, int count, const char *path, int dpi) {
@@ -701,6 +726,9 @@ bool image_save_surface(cairo_surface_t *surf, const char *path, const char *fmt
     if (strcasecmp(fmt, "pdf") == 0) {
         cairo_surface_t *pages[1] = { surf };
         return image_save_multipage_pdf(pages, 1, path, dpi);
+    }
+    if (strcasecmp(fmt, "svg") == 0) {
+        return image_save_svg_annotated(surf, NULL, path);
     }
 
     int w = cairo_image_surface_get_width(surf);
