@@ -13,13 +13,24 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "3.1.0"
+#define SHOLUNA_VERSION "4.0.0"
 #define MAX_ANNOTATIONS 512
-#define MAX_HISTORY 24
+#define MAX_HISTORY 64
 #define MAX_PINS 64
 #define MAX_WIN_RECTS 2048
 #define MAX_SNAPSHOTS 5
 #define MAX_PIN_TRASH 16
+#define MAX_ACTIONS 16
+
+/* Annotation style bitmask flags */
+#define ANNOT_STYLE_DASHED       (1u << 0)
+#define ANNOT_STYLE_DOUBLE_ARROW (1u << 1)
+#define ANNOT_STYLE_BOLD         (1u << 2)
+#define ANNOT_STYLE_ITALIC       (1u << 3)
+#define ANNOT_STYLE_OUTLINE      (1u << 4)
+#define ANNOT_STYLE_TEXT_BG      (1u << 5)
+#define ANNOT_STYLE_RECT_HL      (1u << 6)
+#define ANNOT_STYLE_BRUSH_MOSAIC (1u << 7)
 
 typedef enum {
     COPY_MODE_AUTO = 0,   /* Default: smart per-app X11 clipboard (chat apps -> file URI only; others -> lossless PNG) */
@@ -42,8 +53,30 @@ typedef enum {
     TOOL_SPOTLIGHT,
     TOOL_MAGNIFIER,
     TOOL_NUMBER,
-    TOOL_ERASER
+    TOOL_ERASER,
+    TOOL_POLYLINE,
+    TOOL_CURVE_ARROW,
+    TOOL_AUTO_MOSAIC
 } ToolType;
+
+typedef enum {
+    SEL_SHAPE_RECT = 0,
+    SEL_SHAPE_ROUND_RECT,
+    SEL_SHAPE_ELLIPSE,
+    SEL_SHAPE_FREEHAND
+} SelShape;
+
+typedef enum {
+    BEAUTIFY_TRANSPARENT = 0,
+    BEAUTIFY_AURORA,
+    BEAUTIFY_SUNSET,
+    BEAUTIFY_MINT,
+    BEAUTIFY_OBSIDIAN,
+    BEAUTIFY_SAKURA,
+    BEAUTIFY_WHITE_CARD,
+    BEAUTIFY_MACOS_MOCKUP,
+    BEAUTIFY_PRESET_COUNT
+} BeautifyPreset;
 
 typedef enum {
     OVERLAY_SNIP = 0,
@@ -53,7 +86,9 @@ typedef enum {
     OVERLAY_OCR,
     OVERLAY_COLOR,
     OVERLAY_TRANSLATE,
-    OVERLAY_PIN_LIVE
+    OVERLAY_PIN_LIVE,
+    OVERLAY_FORMULA,
+    OVERLAY_TABLE
 } OverlayMode;
 
 typedef enum {
@@ -79,7 +114,12 @@ typedef struct {
     Color color;
     double thickness;
     bool filled;
+    uint32_t style_flags;
+    int strength;              /* 1..5 for mosaic/blur intensity */
+    char font_family[32];      /* e.g. "Noto Sans CJK SC", "Noto Serif CJK SC", "Noto Sans Mono CJK SC" */
+    Color bg_color;            /* text badge background when ANNOT_STYLE_TEXT_BG */
     double x1, y1, x2, y2;
+    double ctrl_x, ctrl_y;     /* quadratic control point for TOOL_CURVE_ARROW */
     double target_x, target_y; /* Magnifier callout focal point */
     double zoom;               /* Magnifier callout zoom (default 2.5) */
     Pt *pts;
@@ -112,33 +152,61 @@ typedef struct {
 } OcrWordList;
 
 typedef struct {
+    char name[64];
+    char cmd[512];
+} CustomAction;
+
+typedef struct {
+    uint64_t id;
+    int w, h;
+    char group[32];
+    bool locked;
+    bool thumb_mode;
+    bool is_live;
+    bool is_anim;
+} PinInfo;
+
+typedef struct {
     char save_dir[PATH_MAX];
+    char save_format[16];     /* "png", "jpg", "webp", "avif", "bmp", "pdf" */
+    int save_quality;         /* 1..100 */
+    char filename_tpl[128];   /* e.g. "Sholuna_%Y%m%d_%H%M%S" */
     CopyMode copy_mode;
-    int png_level;          /* 0..9 */
+    int png_level;            /* 0..9 */
     bool auto_save;
     bool upscale_2x;
     bool show_magnifier;
     bool show_notify;
     bool pin_dblclick_thumb;
     bool beautify_enabled;
+    int beautify_preset;      /* BeautifyPreset */
     int beautify_radius;
     int beautify_shadow;
+    int beautify_padding;
     bool beautify_transparent;
+    char watermark_text[128];
+    uint32_t hidden_tools_mask;
     bool pin_auto_ocr;
     bool pin_shadow;
+    char pin_border_hex[16];
+    int pin_border_width;
     bool show_float_ball;
     int delay_sec;
-    int rec_fps;            /* 15, 24, 30, 60 */
-    char rec_fmt[16];       /* "gif", "mp4", "mp4rgb", "webp" */
+    int rec_fps;              /* 15, 24, 30, 60 */
+    char rec_fmt[16];         /* "gif", "mp4", "mp4rgb", "webp", "apng" */
     bool rec_keymouse_fx;
     bool rec_trim_preview;
-    int scroll_interval_ms; /* 100..2000 */
-    int scroll_steps;       /* wheel ticks per auto-scroll */
+    bool rec_sys_audio;
+    bool rec_mic_audio;
+    bool rec_webcam;
+    int scroll_interval_ms;   /* 100..2000 */
+    int scroll_steps;         /* wheel ticks per auto-scroll */
     char ai_api_url[512];
     char ai_model[128];
     char ai_api_key[256];
     char ai_target_lang[64];
     bool hotkeys_enabled;
+    bool hk_disable_fullscreen;
     char hk_snip[64];         /* default "Ctrl+1" */
     char hk_delay[64];        /* default "Alt+1" */
     char hk_snip_copy[64];    /* default "Ctrl+Alt+1" */
@@ -202,11 +270,21 @@ bool config_ensure_dirs(const PixConfig *cfg);
 bool config_load(PixConfig *cfg);
 bool config_save(const PixConfig *cfg);
 void history_add(const char *path, int w, int h, int64_t size_bytes);
+void history_remove_path(const char *path);
 void history_scan_existing(void);
 void sholuna_notify(const char *title, const char *body);
 void app_register_own_window(Window w);
 void app_unregister_own_window(Window w);
 bool app_is_own_window(Window w);
+
+/* actions.c */
+void actions_load(void);
+bool actions_save(void);
+int actions_count(void);
+const CustomAction *actions_get(int idx);
+bool actions_run_on_file(int idx, const char *filepath, int w, int h);
+bool actions_run_by_name(const char *name, const char *filepath, int w, int h);
+void actions_show_editor(GtkWindow *parent);
 
 /* capture.c */
 cairo_surface_t *capture_region_shm(int x, int y, int w, int h);
@@ -216,6 +294,7 @@ Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen
 int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
                                 Rect *out_stack, int max_stack);
 void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list);
+int detect_atspi_regions(WinRectList *list);
 Display *capture_xdisplay(void);
 void snapshot_push_surface(cairo_surface_t *s);
 void snapshot_push_surface_async(cairo_surface_t *s);
@@ -227,12 +306,22 @@ cairo_surface_t *surface_crop(cairo_surface_t *src, Rect r);
 cairo_surface_t *surface_clone_rgb24(cairo_surface_t *src);
 cairo_surface_t *surface_clone_preserve(cairo_surface_t *src);
 cairo_surface_t *surface_upscale_2x_crisp(cairo_surface_t *src);
+cairo_surface_t *surface_apply_shape_mask(cairo_surface_t *src, SelShape shape, int radius,
+                                          const Pt *poly_pts, int poly_count);
+cairo_surface_t *surface_apply_beautify_ex(cairo_surface_t *src, int preset, int radius,
+                                           int shadow_blur, int padding, const char *watermark);
 cairo_surface_t *surface_apply_beautify(cairo_surface_t *src, int radius, int shadow_blur,
                                         bool transparent_bg);
+const char *beautify_preset_name(int preset);
 bool surface_has_alpha(cairo_surface_t *surf);
 bool png_save_surface(cairo_surface_t *surf, const char *path, int compression_level, int dpi);
+bool image_save_surface(cairo_surface_t *surf, const char *path, const char *fmt,
+                        int quality, int png_level, int dpi);
+bool image_save_multipage_pdf(cairo_surface_t **pages, int count, const char *path, int dpi);
 uint8_t *png_encode_memory(cairo_surface_t *surf, int compression_level, int dpi, size_t *out_len);
 cairo_surface_t *png_load_file(const char *path);
+void expand_filename_template(char *buf, size_t sz, const char *dir, const char *tpl,
+                              int w, int h, const char *ext);
 void make_screenshot_path(char *buf, size_t sz, const char *dir, const char *prefix, const char *ext);
 void format_size_human(int64_t bytes, char *buf, size_t sz);
 
@@ -254,6 +343,9 @@ char *path_from_uri(const char *uri);
 
 /* qr.c */
 bool qr_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz);
+bool barcode_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz);
+bool code_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz, bool *out_is_barcode);
+cairo_surface_t *qr_encode_surface(const char *text, int pixel_scale);
 
 /* annotate.c */
 void annot_init(AnnotList *list);
@@ -285,6 +377,17 @@ void ocr_words_free(OcrWordList *list);
 char *ocr_recognize_surface_sync(cairo_surface_t *surf);
 bool ocr_extract_words_sync(cairo_surface_t *surf, OcrWordList *out);
 void ocr_run_on_surface(cairo_surface_t *surf);
+
+/* ai_vision.c */
+char *ai_vision_chat_surface_sync(cairo_surface_t *surf, const char *prompt, char **out_err);
+char *formula_latex_to_typst(const char *latex);
+char *formula_latex_to_asciimath(const char *latex);
+char *formula_latex_to_mathml(const char *latex);
+void ai_formula_run_on_surface(cairo_surface_t *surf);
+void ai_table_run_on_surface(cairo_surface_t *surf);
+bool table_export_csv(char ***cells, int rows, int cols, const char *path);
+bool table_export_markdown(char ***cells, int rows, int cols, char **out_md);
+bool table_export_xlsx(char ***cells, int rows, int cols, const char *path);
 
 /* translate.c */
 void translate_run_on_surface(cairo_surface_t *surf, int pin_x, int pin_y);
@@ -320,13 +423,22 @@ const char *hotkey_get_spec(HotkeyAction act);
 void pin_create_from_surface(cairo_surface_t *surf, int x, int y, const char *saved_path);
 void pin_create_live_region(Rect r);
 void pin_create_from_file(const char *path);
+bool pin_create_from_gif_file(const char *path, int x, int y);
 void pin_create_from_clipboard(void);
 void pin_create_from_text(const char *text);
+void pin_create_whiteboard(int w, int h);
 bool pin_restore_last(void);
 void pin_toggle_all_visibility(void);
 void pin_disable_all_clickthrough(void);
 void pin_close_all_to_trash(void);
 void pin_close_all(void);
+void pin_all_thumbnail(bool thumb);
+void pin_group_toggle(const char *group);
+void pin_group_close(const char *group);
+bool pin_merge_visible(int mode); /* 0 = horizontal, 1 = vertical, 2 = layout */
+int pin_list_snapshot(PinInfo *out, int max_n);
+void pin_focus_by_id(uint64_t id);
+void pin_close_by_id(uint64_t id);
 int pin_count(void);
 
 /* longshot.c */
@@ -337,6 +449,9 @@ typedef struct {
     int cap_h;
     int max_h;
     int frame_h;
+    int orig_w;
+    int orig_h;
+    bool horizontal;       /* true = transpose frames so horizontal stitch reuses vertical engine */
     int cur_y;             /* Logical canvas Y corresponding to row 0 of anchor_rgb */
     uint8_t *anchor_rgb;   /* Last matched frame RGB24 (never overwritten on failed match) */
     uint8_t *anchor_gray;  /* Cached grayscale of anchor_rgb */
@@ -353,21 +468,27 @@ typedef struct {
     int sbar_fill_y;
     uint8_t sbar_col_rgb[24 * 3];
     bool static_locked;
+    int top_static_streak;
     int frame_count;
     int fail_streak;
     double last_match_err;
 } ScrollStitcher;
 
 bool stitcher_init(ScrollStitcher *st, int w, int max_h);
+bool stitcher_init_ex(ScrollStitcher *st, int w, int h, int max_extent, bool horizontal);
 void stitcher_free(ScrollStitcher *st);
-/* Returns >0 delta_y appended, 0 identical, -2 trimmed scroll-back, -1 mismatch/full */
+/* Returns >0 delta appended, 0 identical, -2 trimmed scroll-back, -1 mismatch/full */
 int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h);
 cairo_surface_t *stitcher_finalize_surface(const ScrollStitcher *st);
+Rect surface_auto_trim_margins(cairo_surface_t *surf);
 void longshot_start(Rect r);
 
 /* recorder.c */
 void recorder_start(Rect r);
 void recorder_stop_if_active(void);
+
+/* gallery.c */
+void gallery_show_window(void);
 
 /* tray.c */
 void tray_init(void);

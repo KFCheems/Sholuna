@@ -1,0 +1,691 @@
+#include "sholuna.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <zlib.h>
+
+static void json_esc(GString *gs, const char *s) {
+    g_string_append_c(gs, '"');
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"') g_string_append(gs, "\\\"");
+        else if (c == '\\') g_string_append(gs, "\\\\");
+        else if (c == '\n') g_string_append(gs, "\\n");
+        else if (c == '\r') g_string_append(gs, "\\r");
+        else if (c == '\t') g_string_append(gs, "\\t");
+        else if (c < 0x20) g_string_append_printf(gs, "\\u%04x", c);
+        else g_string_append_c(gs, (char)c);
+    }
+    g_string_append_c(gs, '"');
+}
+
+static char *extract_content_json(const char *json) {
+    const char *p = strstr(json, "\"content\"");
+    if (!p) return NULL;
+    p = strchr(p + 9, ':');
+    if (!p) return NULL;
+    p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '"') return NULL;
+    p++;
+
+    GString *out = g_string_new("");
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') g_string_append_c(out, '\n');
+            else if (*p == 'r') {}
+            else if (*p == 't') g_string_append_c(out, '\t');
+            else if (*p == '"' || *p == '\\' || *p == '/') g_string_append_c(out, *p);
+            else if (*p == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                     isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                unsigned int cp = 0; sscanf(p + 1, "%4x", &cp);
+                g_string_append_unichar(out, (gunichar)cp); p += 4;
+            } else g_string_append_c(out, *p);
+        } else {
+            g_string_append_c(out, *p);
+        }
+        p++;
+    }
+    char *res = strdup(out->str);
+    g_string_free(out, TRUE);
+    return res;
+}
+
+static char *strip_code_fences(char *s) {
+    if (!s) return NULL;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (strncmp(s, "```", 3) == 0) {
+        char *nl = strchr(s, '\n');
+        if (nl) s = nl + 1;
+    }
+    char *res = strdup(s);
+    char *end = strstr(res, "```");
+    if (end) *end = '\0';
+    size_t l = strlen(res);
+    while (l > 0 && isspace((unsigned char)res[l - 1])) res[--l] = '\0';
+    return res;
+}
+
+char *ai_vision_chat_surface_sync(cairo_surface_t *surf, const char *prompt, char **out_err) {
+    if (out_err) *out_err = NULL;
+    if (!surf || !prompt) return NULL;
+
+    size_t png_len = 0;
+    uint8_t *png_buf = png_encode_memory(surf, 2, 96, &png_len);
+    if (!png_buf || png_len == 0) {
+        if (out_err) *out_err = strdup("PNG 编码失败");
+        return NULL;
+    }
+    gchar *b64 = g_base64_encode(png_buf, png_len);
+    free(png_buf);
+
+    GString *body = g_string_new("{\"model\":");
+    json_esc(body, g_app.cfg.ai_model);
+    g_string_append(body, ",\"temperature\":0.0,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+    json_esc(body, prompt);
+    g_string_append(body, "},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,");
+    g_string_append(body, b64);
+    g_string_append(body, "\"}}]}]}");
+    g_free(b64);
+
+    char tmpl[] = "/tmp/sholuna-vis-XXXXXX.json";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        g_string_free(body, TRUE);
+        if (out_err) *out_err = strdup("无法创建临时请求文件");
+        return NULL;
+    }
+    ssize_t wr = write(fd, body->str, body->len); (void)wr;
+    close(fd);
+    g_string_free(body, TRUE);
+
+    char auth_hdr[320] = {0};
+    char data_arg[PATH_MAX + 4];
+    snprintf(data_arg, sizeof(data_arg), "@%s", tmpl);
+    char *argv[16]; int n = 0;
+    argv[n++] = "/usr/bin/curl"; argv[n++] = "-sS"; argv[n++] = "--max-time"; argv[n++] = "60";
+    argv[n++] = "-X"; argv[n++] = "POST";
+    argv[n++] = "-H"; argv[n++] = "Content-Type: application/json";
+    if (g_app.cfg.ai_api_key[0]) {
+        snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s", g_app.cfg.ai_api_key);
+        argv[n++] = "-H"; argv[n++] = auth_hdr;
+    }
+    argv[n++] = "--data-binary"; argv[n++] = data_arg;
+    argv[n++] = g_app.cfg.ai_api_url; argv[n] = NULL;
+
+    gchar *out_buf = NULL, *err_buf = NULL;
+    gint status = 0; GError *err = NULL;
+    gboolean ok = g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL,
+                               &out_buf, &err_buf, &status, &err);
+    unlink(tmpl);
+    if (err) g_error_free(err);
+
+    char *res = NULL;
+    if (ok && status == 0 && out_buf && *out_buf) {
+        char *raw = extract_content_json(out_buf);
+        if (raw) { res = strip_code_fences(raw); free(raw); }
+        else if (out_err) *out_err = strdup("视觉模型返回无法解析（请确认模型支持图像输入）");
+    } else if (out_err) {
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "无法连接视觉模型 (%s)：%s", g_app.cfg.ai_api_url,
+                 (err_buf && *err_buf) ? err_buf : "请确认服务已启动");
+        *out_err = strdup(msg);
+    }
+    g_free(out_buf); g_free(err_buf);
+    return res;
+}
+
+/* ---- Pure-C LaTeX -> Typst / AsciiMath / MathML Converters ---- */
+static const char *read_brace_group(const char *p, GString *dst) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') {
+        if (*p) g_string_append_c(dst, *p++);
+        return p;
+    }
+    p++;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (*p == '{') depth++;
+        else if (*p == '}') { depth--; if (depth == 0) { p++; break; } }
+        g_string_append_c(dst, *p++);
+    }
+    return p;
+}
+
+char *formula_latex_to_typst(const char *latex) {
+    if (!latex) return strdup("");
+    GString *gs = g_string_new("$ ");
+    const char *p = latex;
+    while (*p) {
+        if (strncmp(p, "\\frac", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""), *b = g_string_new("");
+            p = read_brace_group(p + 5, a); p = read_brace_group(p, b);
+            char *ta = formula_latex_to_typst(a->str), *tb = formula_latex_to_typst(b->str);
+            /* strip outer $ ... $ */
+            size_t la = strlen(ta), lb = strlen(tb);
+            if (la >= 4) { ta[la - 2] = '\0'; }
+            if (lb >= 4) { tb[lb - 2] = '\0'; }
+            g_string_append_printf(gs, "(%s) / (%s)", la >= 4 ? ta + 2 : a->str, lb >= 4 ? tb + 2 : b->str);
+            free(ta); free(tb); g_string_free(a, TRUE); g_string_free(b, TRUE);
+        } else if (strncmp(p, "\\sqrt", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""); p = read_brace_group(p + 5, a);
+            g_string_append_printf(gs, "sqrt(%s)", a->str); g_string_free(a, TRUE);
+        } else if (strncmp(p, "\\left", 5) == 0) { p += 5; }
+        else if (strncmp(p, "\\right", 6) == 0) { p += 6; }
+        else if (strncmp(p, "\\cdot", 5) == 0) { g_string_append(gs, "dot "); p += 5; }
+        else if (strncmp(p, "\\times", 6) == 0) { g_string_append(gs, "times "); p += 6; }
+        else if (strncmp(p, "\\leq", 4) == 0 || strncmp(p, "\\le", 3) == 0) { g_string_append(gs, "<= "); p += (p[3] == 'q' ? 4 : 3); }
+        else if (strncmp(p, "\\geq", 4) == 0 || strncmp(p, "\\ge", 3) == 0) { g_string_append(gs, ">= "); p += (p[3] == 'q' ? 4 : 3); }
+        else if (strncmp(p, "\\neq", 4) == 0) { g_string_append(gs, "!= "); p += 4; }
+        else if (strncmp(p, "\\infty", 6) == 0) { g_string_append(gs, "oo "); p += 6; }
+        else if (strncmp(p, "\\pm", 3) == 0) { g_string_append(gs, "plus.minus "); p += 3; }
+        else if (*p == '\\') {
+            p++;
+            while (*p && isalpha((unsigned char)*p)) g_string_append_c(gs, *p++);
+        } else if (*p == '{') { g_string_append_c(gs, '('); p++; }
+        else if (*p == '}') { g_string_append_c(gs, ')'); p++; }
+        else if (*p == '$') { p++; }
+        else { g_string_append_c(gs, *p++); }
+    }
+    g_string_append(gs, " $");
+    char *r = strdup(gs->str); g_string_free(gs, TRUE); return r;
+}
+
+char *formula_latex_to_asciimath(const char *latex) {
+    if (!latex) return strdup("");
+    GString *gs = g_string_new("");
+    const char *p = latex;
+    while (*p) {
+        if (strncmp(p, "\\frac", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""), *b = g_string_new("");
+            p = read_brace_group(p + 5, a); p = read_brace_group(p, b);
+            g_string_append_printf(gs, "(%s)/(%s)", a->str, b->str);
+            g_string_free(a, TRUE); g_string_free(b, TRUE);
+        } else if (strncmp(p, "\\sqrt", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""); p = read_brace_group(p + 5, a);
+            g_string_append_printf(gs, "sqrt(%s)", a->str); g_string_free(a, TRUE);
+        } else if (strncmp(p, "\\left", 5) == 0) { p += 5; }
+        else if (strncmp(p, "\\right", 6) == 0) { p += 6; }
+        else if (strncmp(p, "\\times", 6) == 0) { g_string_append(gs, "xx "); p += 6; }
+        else if (strncmp(p, "\\cdot", 5) == 0) { g_string_append(gs, "* "); p += 5; }
+        else if (strncmp(p, "\\infty", 6) == 0) { g_string_append(gs, "oo "); p += 6; }
+        else if (*p == '\\') {
+            p++;
+            while (*p && isalpha((unsigned char)*p)) g_string_append_c(gs, *p++);
+        } else if (*p == '$') { p++; }
+        else { g_string_append_c(gs, *p++); }
+    }
+    char *r = strdup(gs->str); g_string_free(gs, TRUE); return r;
+}
+
+static void mathml_append_expr(GString *gs, const char *s) {
+    const char *p = s;
+    while (*p) {
+        if (isspace((unsigned char)*p) || *p == '$') { p++; continue; }
+        if (strncmp(p, "\\frac", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""), *b = g_string_new("");
+            p = read_brace_group(p + 5, a); p = read_brace_group(p, b);
+            g_string_append(gs, "<mfrac><mrow>"); mathml_append_expr(gs, a->str);
+            g_string_append(gs, "</mrow><mrow>"); mathml_append_expr(gs, b->str);
+            g_string_append(gs, "</mrow></mfrac>");
+            g_string_free(a, TRUE); g_string_free(b, TRUE);
+        } else if (strncmp(p, "\\sqrt", 5) == 0 && !isalpha((unsigned char)p[5])) {
+            GString *a = g_string_new(""); p = read_brace_group(p + 5, a);
+            g_string_append(gs, "<msqrt>"); mathml_append_expr(gs, a->str);
+            g_string_append(gs, "</msqrt>"); g_string_free(a, TRUE);
+        } else if (*p == '^' || *p == '_') {
+            bool is_sup = (*p == '^');
+            GString *a = g_string_new(""); p = read_brace_group(p + 1, a);
+            g_string_append(gs, is_sup ? "<msup><mrow/>" : "<msub><mrow/>");
+            g_string_append(gs, "<mrow>"); mathml_append_expr(gs, a->str);
+            g_string_append(gs, is_sup ? "</mrow></msup>" : "</mrow></msub>");
+            g_string_free(a, TRUE);
+        } else if (*p == '\\') {
+            p++;
+            char cmd[32]; int k = 0;
+            while (*p && isalpha((unsigned char)*p) && k < 30) cmd[k++] = *p++;
+            cmd[k] = '\0';
+            if (strcmp(cmd, "pm") == 0) g_string_append(gs, "<mo>&#xB1;</mo>");
+            else if (strcmp(cmd, "times") == 0) g_string_append(gs, "<mo>&#xD7;</mo>");
+            else if (strcmp(cmd, "cdot") == 0) g_string_append(gs, "<mo>&#xB7;</mo>");
+            else if (strcmp(cmd, "infty") == 0) g_string_append(gs, "<mi>&#x221E;</mi>");
+            else if (strcmp(cmd, "leq") == 0 || strcmp(cmd, "le") == 0) g_string_append(gs, "<mo>&#x2264;</mo>");
+            else if (strcmp(cmd, "geq") == 0 || strcmp(cmd, "ge") == 0) g_string_append(gs, "<mo>&#x2265;</mo>");
+            else if (strcmp(cmd, "neq") == 0) g_string_append(gs, "<mo>&#x2260;</mo>");
+            else if (strcmp(cmd, "sum") == 0) g_string_append(gs, "<mo>&#x2211;</mo>");
+            else if (strcmp(cmd, "int") == 0) g_string_append(gs, "<mo>&#x222B;</mo>");
+            else if (strcmp(cmd, "left") != 0 && strcmp(cmd, "right") != 0 && k > 0)
+                g_string_append_printf(gs, "<mi>%s</mi>", cmd);
+        } else if (isdigit((unsigned char)*p)) {
+            g_string_append(gs, "<mn>");
+            while (isdigit((unsigned char)*p) || *p == '.') g_string_append_c(gs, *p++);
+            g_string_append(gs, "</mn>");
+        } else if (isalpha((unsigned char)*p)) {
+            g_string_append_printf(gs, "<mi>%c</mi>", *p++);
+        } else if (*p == '{' || *p == '}') {
+            p++;
+        } else {
+            gchar *esc = g_markup_escape_text(p, 1);
+            g_string_append_printf(gs, "<mo>%s</mo>", esc); g_free(esc); p++;
+        }
+    }
+}
+
+char *formula_latex_to_mathml(const char *latex) {
+    GString *gs = g_string_new("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow>");
+    if (latex) mathml_append_expr(gs, latex);
+    g_string_append(gs, "</mrow></math>");
+    char *r = strdup(gs->str); g_string_free(gs, TRUE); return r;
+}
+
+/* ---- Formula Dialog ---- */
+typedef struct { GtkWidget *win; GtkTextBuffer *buf; } FormulaCtx;
+static void f_copy_fmt(GtkButton *b, gpointer d) {
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "fmt"));
+    FormulaCtx *ctx = d;
+    GtkTextIter s, e; gtk_text_buffer_get_bounds(ctx->buf, &s, &e);
+    gchar *t = gtk_text_buffer_get_text(ctx->buf, &s, &e, FALSE);
+    if (!t) return;
+    char *out = NULL;
+    if (mode == 0) out = strdup(t);
+    else if (mode == 1) out = formula_latex_to_typst(t);
+    else if (mode == 2) out = formula_latex_to_asciimath(t);
+    else out = formula_latex_to_mathml(t);
+    clipboard_copy_text(out);
+    sholuna_notify("Sholuna 公式识别", mode == 0 ? "已复制 LaTeX" : mode == 1 ? "已复制 Typst" : mode == 2 ? "已复制 AsciiMath" : "已复制 MathML");
+    free(out); g_free(t);
+}
+static void f_destroy(GtkWidget *w, gpointer d) { (void)w; free(d); }
+
+typedef struct { cairo_surface_t *surf; char *latex; char *err; } FormulaJob;
+static gboolean formula_done_idle(gpointer d) {
+    FormulaJob *job = d;
+    FormulaCtx *ctx = calloc(1, sizeof(FormulaCtx));
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "Sholuna 公式识别 (LaTeX / Typst / AsciiMath / MathML)");
+    gtk_window_set_default_size(GTK_WINDOW(win), 560, 280);
+    gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+    gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    ctx->win = win;
+
+    GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(vb), 12);
+    GtkWidget *sc = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *tv = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(tv), GTK_WRAP_WORD_CHAR);
+    ctx->buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
+    gtk_text_buffer_set_text(ctx->buf, job->latex ? job->latex : (job->err ? job->err : ""), -1);
+    gtk_container_add(GTK_CONTAINER(sc), tv);
+    gtk_box_pack_start(GTK_BOX(vb), sc, TRUE, TRUE, 0);
+
+    GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    static const char *LBLS[4] = { "复制 LaTeX", "复制 Typst", "复制 AsciiMath", "复制 MathML" };
+    for (int i = 0; i < 4; i++) {
+        GtkWidget *b = gtk_button_new_with_label(LBLS[i]);
+        if (i == 0) gtk_style_context_add_class(gtk_widget_get_style_context(b), "sholuna-accent");
+        g_object_set_data(G_OBJECT(b), "fmt", GINT_TO_POINTER(i));
+        g_signal_connect(b, "clicked", G_CALLBACK(f_copy_fmt), ctx);
+        gtk_box_pack_start(GTK_BOX(hb), b, FALSE, FALSE, 0);
+    }
+    g_signal_connect(win, "destroy", G_CALLBACK(f_destroy), ctx);
+    gtk_box_pack_start(GTK_BOX(vb), hb, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(win), vb);
+    gtk_widget_show_all(win);
+
+    if (job->latex && *job->latex) clipboard_copy_text(job->latex);
+    cairo_surface_destroy(job->surf); free(job->latex); free(job->err); free(job);
+    return G_SOURCE_REMOVE;
+}
+static gpointer formula_thread(gpointer d) {
+    FormulaJob *job = d;
+    job->latex = ai_vision_chat_surface_sync(
+        job->surf,
+        "Recognize the mathematical formula in this image. Output ONLY the clean LaTeX source expression, without any explanation, markdown fences, or outer $$ delimiters.",
+        &job->err);
+    g_idle_add(formula_done_idle, job);
+    return NULL;
+}
+void ai_formula_run_on_surface(cairo_surface_t *surf) {
+    if (!surf) return;
+    FormulaJob *job = calloc(1, sizeof(FormulaJob));
+    job->surf = surface_clone_rgb24(surf);
+    sholuna_notify("Sholuna 公式识别", "正在识别数学公式...");
+    g_thread_unref(g_thread_new("sholuna-formula", formula_thread, job));
+}
+
+/* ---- Table Recognition & Pure-C Minimal .xlsx (OpenXML ZIP with zlib crc32) ---- */
+static void le16(GByteArray *ba, uint16_t v) { uint8_t b[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; g_byte_array_append(ba, b, 2); }
+static void le32(GByteArray *ba, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    g_byte_array_append(ba, b, 4);
+}
+
+typedef struct { const char *name; const uint8_t *data; uint32_t len; uint32_t crc; uint32_t off; } ZipEnt;
+
+static bool write_stored_zip(const char *path, ZipEnt *ents, int n) {
+    GByteArray *out = g_byte_array_new();
+    for (int i = 0; i < n; i++) {
+        ents[i].off = out->len;
+        ents[i].crc = (uint32_t)crc32(0L, ents[i].data, ents[i].len);
+        uint16_t nl = (uint16_t)strlen(ents[i].name);
+        le32(out, 0x04034B50u); le16(out, 20); le16(out, 0); le16(out, 0);
+        le16(out, 0); le16(out, 0); le32(out, ents[i].crc);
+        le32(out, ents[i].len); le32(out, ents[i].len);
+        le16(out, nl); le16(out, 0);
+        g_byte_array_append(out, (const uint8_t *)ents[i].name, nl);
+        g_byte_array_append(out, ents[i].data, ents[i].len);
+    }
+    uint32_t cd_off = out->len;
+    for (int i = 0; i < n; i++) {
+        uint16_t nl = (uint16_t)strlen(ents[i].name);
+        le32(out, 0x02014B50u); le16(out, 20); le16(out, 20); le16(out, 0); le16(out, 0);
+        le16(out, 0); le16(out, 0); le32(out, ents[i].crc);
+        le32(out, ents[i].len); le32(out, ents[i].len);
+        le16(out, nl); le16(out, 0); le16(out, 0); le16(out, 0); le16(out, 0);
+        le32(out, 0); le32(out, ents[i].off);
+        g_byte_array_append(out, (const uint8_t *)ents[i].name, nl);
+    }
+    uint32_t cd_sz = out->len - cd_off;
+    le32(out, 0x06054B50u); le16(out, 0); le16(out, 0);
+    le16(out, (uint16_t)n); le16(out, (uint16_t)n);
+    le32(out, cd_sz); le32(out, cd_off); le16(out, 0);
+
+    FILE *fp = fopen(path, "wb");
+    bool ok = false;
+    if (fp) { ok = (fwrite(out->data, 1, out->len, fp) == out->len); fclose(fp); }
+    g_byte_array_free(out, TRUE);
+    return ok;
+}
+
+static void col_name_xlsx(int c, char *out) {
+    char tmp[8]; int n = 0; c++;
+    while (c > 0 && n < 7) { c--; tmp[n++] = (char)('A' + (c % 26)); c /= 26; }
+    for (int i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+    out[n] = '\0';
+}
+
+bool table_export_xlsx(char ***cells, int rows, int cols, const char *path) {
+    if (!cells || rows <= 0 || cols <= 0 || !path) return false;
+    static const char *CT =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+        "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/></Types>";
+    static const char *RELS =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    static const char *WB =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+    static const char *WBR =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>";
+
+    GString *sh = g_string_new(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>");
+    for (int r = 0; r < rows; r++) {
+        g_string_append_printf(sh, "<row r=\"%d\">", r + 1);
+        for (int c = 0; c < cols; c++) {
+            const char *txt = (cells[r] && cells[r][c]) ? cells[r][c] : "";
+            char cn[8]; col_name_xlsx(c, cn);
+            gchar *esc = g_markup_escape_text(txt, -1);
+            g_string_append_printf(sh, "<c r=\"%s%d\" t=\"inlineStr\"><is><t>%s</t></is></c>", cn, r + 1, esc);
+            g_free(esc);
+        }
+        g_string_append(sh, "</row>");
+    }
+    g_string_append(sh, "</sheetData></worksheet>");
+
+    ZipEnt ents[5] = {
+        { "[Content_Types].xml", (const uint8_t *)CT, (uint32_t)strlen(CT), 0, 0 },
+        { "_rels/.rels", (const uint8_t *)RELS, (uint32_t)strlen(RELS), 0, 0 },
+        { "xl/workbook.xml", (const uint8_t *)WB, (uint32_t)strlen(WB), 0, 0 },
+        { "xl/_rels/workbook.xml.rels", (const uint8_t *)WBR, (uint32_t)strlen(WBR), 0, 0 },
+        { "xl/worksheets/sheet1.xml", (const uint8_t *)sh->str, (uint32_t)sh->len, 0, 0 },
+    };
+    bool ok = write_stored_zip(path, ents, 5);
+    g_string_free(sh, TRUE);
+    return ok;
+}
+
+bool table_export_csv(char ***cells, int rows, int cols, const char *path) {
+    FILE *fp = fopen(path, "w");
+    if (!fp) return false;
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            const char *t = (cells[r] && cells[r][c]) ? cells[r][c] : "";
+            if (c > 0) fputc(',', fp);
+            bool q = (strchr(t, ',') || strchr(t, '"') || strchr(t, '\n'));
+            if (q) fputc('"', fp);
+            for (const char *p = t; *p; p++) { if (*p == '"') fputs("\"\"", fp); else fputc(*p, fp); }
+            if (q) fputc('"', fp);
+        }
+        fputc('\n', fp);
+    }
+    fclose(fp);
+    return true;
+}
+
+bool table_export_markdown(char ***cells, int rows, int cols, char **out_md) {
+    if (!cells || rows <= 0 || cols <= 0 || !out_md) return false;
+    GString *gs = g_string_new("");
+    for (int r = 0; r < rows; r++) {
+        g_string_append_c(gs, '|');
+        for (int c = 0; c < cols; c++) {
+            g_string_append_printf(gs, " %s |", (cells[r] && cells[r][c]) ? cells[r][c] : "");
+        }
+        g_string_append_c(gs, '\n');
+        if (r == 0) {
+            g_string_append_c(gs, '|');
+            for (int c = 0; c < cols; c++) g_string_append(gs, " --- |");
+            g_string_append_c(gs, '\n');
+        }
+    }
+    *out_md = strdup(gs->str);
+    g_string_free(gs, TRUE);
+    return true;
+}
+
+typedef struct {
+    GtkWidget *win;
+    char ***cells;
+    int rows, cols;
+} TableCtx;
+
+static void free_cells(char ***cells, int rows, int cols) {
+    if (!cells) return;
+    for (int r = 0; r < rows; r++) {
+        if (!cells[r]) continue;
+        for (int c = 0; c < cols; c++) free(cells[r][c]);
+        free(cells[r]);
+    }
+    free(cells);
+}
+
+static char ***parse_tsv_table(const char *tsv, int *out_rows, int *out_cols) {
+    *out_rows = 0; *out_cols = 0;
+    if (!tsv || !*tsv) return NULL;
+    char *dup = strdup(tsv);
+    int rows = 0, max_c = 0;
+    for (char *p = dup; *p; p++) if (*p == '\n') rows++;
+    rows += 1;
+    char ***cells = calloc((size_t)rows, sizeof(char **));
+    int r = 0;
+    char *sp = NULL;
+    for (char *ln = strtok_r(dup, "\n", &sp); ln && r < rows; ln = strtok_r(NULL, "\n", &sp)) {
+        int nc = 1; for (char *q = ln; *q; q++) if (*q == '\t') nc++;
+        if (nc > max_c) max_c = nc;
+        r++;
+    }
+    free(dup);
+    if (r == 0 || max_c == 0) { free(cells); return NULL; }
+    for (int i = 0; i < r; i++) cells[i] = calloc((size_t)max_c, sizeof(char *));
+    dup = strdup(tsv);
+    int ri = 0; sp = NULL;
+    for (char *ln = strtok_r(dup, "\n", &sp); ln && ri < r; ln = strtok_r(NULL, "\n", &sp)) {
+        int ci = 0; char *cp = ln;
+        while (ci < max_c) {
+            char *tab = strchr(cp, '\t');
+            if (tab) *tab = '\0';
+            cells[ri][ci++] = strdup(cp);
+            if (!tab) break;
+            cp = tab + 1;
+        }
+        for (; ci < max_c; ci++) cells[ri][ci] = strdup("");
+        ri++;
+    }
+    free(dup);
+    *out_rows = ri; *out_cols = max_c;
+    return cells;
+}
+
+static void tbl_btn_cb(GtkButton *b, gpointer d) {
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "mode"));
+    TableCtx *ctx = d;
+    if (mode == 0) {
+        GString *gs = g_string_new("");
+        for (int r = 0; r < ctx->rows; r++) {
+            for (int c = 0; c < ctx->cols; c++) {
+                if (c > 0) g_string_append_c(gs, '\t');
+                g_string_append(gs, ctx->cells[r][c] ? ctx->cells[r][c] : "");
+            }
+            g_string_append_c(gs, '\n');
+        }
+        clipboard_copy_text(gs->str); g_string_free(gs, TRUE);
+        sholuna_notify("Sholuna 表格识别", "已复制 TSV（可直接粘贴至 Excel/WPS）");
+    } else if (mode == 1) {
+        char *md = NULL;
+        if (table_export_markdown(ctx->cells, ctx->rows, ctx->cols, &md)) {
+            clipboard_copy_text(md); free(md);
+            sholuna_notify("Sholuna 表格识别", "已复制 Markdown 表格");
+        }
+    } else {
+        config_ensure_dirs(&g_app.cfg);
+        char path[PATH_MAX];
+        make_screenshot_path(path, sizeof(path), g_app.cfg.save_dir, "Sholuna_table", mode == 2 ? "xlsx" : "csv");
+        bool ok = (mode == 2) ? table_export_xlsx(ctx->cells, ctx->rows, ctx->cols, path)
+                              : table_export_csv(ctx->cells, ctx->rows, ctx->cols, path);
+        if (ok) { clipboard_copy_file(path); sholuna_notify("Sholuna 表格已导出", path); }
+    }
+}
+static void tbl_destroy(GtkWidget *w, gpointer d) {
+    (void)w; TableCtx *ctx = d;
+    free_cells(ctx->cells, ctx->rows, ctx->cols); free(ctx);
+}
+
+typedef struct { cairo_surface_t *surf; char ***cells; int rows, cols; } TableJob;
+static gboolean table_done_idle(gpointer d) {
+    TableJob *job = d;
+    TableCtx *ctx = calloc(1, sizeof(TableCtx));
+    ctx->cells = job->cells; ctx->rows = job->rows; ctx->cols = job->cols;
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "Sholuna 表格识别 (Excel / CSV / Markdown)");
+    gtk_window_set_default_size(GTK_WINDOW(win), 660, 360);
+    gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+    gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    ctx->win = win;
+
+    GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(vb), 12);
+
+    if (ctx->rows > 0 && ctx->cols > 0) {
+        GType *types = malloc((size_t)ctx->cols * sizeof(GType));
+        for (int c = 0; c < ctx->cols; c++) types[c] = G_TYPE_STRING;
+        GtkListStore *ls = gtk_list_store_newv(ctx->cols, types);
+        free(types);
+        for (int r = 0; r < ctx->rows; r++) {
+            GtkTreeIter it; gtk_list_store_append(ls, &it);
+            for (int c = 0; c < ctx->cols; c++)
+                gtk_list_store_set(ls, &it, c, ctx->cells[r][c] ? ctx->cells[r][c] : "", -1);
+        }
+        GtkWidget *tv = gtk_tree_view_new_with_model(GTK_TREE_MODEL(ls));
+        g_object_unref(ls);
+        for (int c = 0; c < ctx->cols; c++) {
+            char cn[8]; col_name_xlsx(c, cn);
+            GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(
+                cn, gtk_cell_renderer_text_new(), "text", c, NULL);
+            gtk_tree_view_append_column(GTK_TREE_VIEW(tv), col);
+        }
+        GtkWidget *sc = gtk_scrolled_window_new(NULL, NULL);
+        gtk_container_add(GTK_CONTAINER(sc), tv);
+        gtk_box_pack_start(GTK_BOX(vb), sc, TRUE, TRUE, 0);
+    } else {
+        gtk_box_pack_start(GTK_BOX(vb), gtk_label_new("(未识别到表格内容)"), TRUE, TRUE, 0);
+    }
+
+    GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    static const char *LBLS[4] = { "复制 Excel/TSV", "复制 Markdown", "导出 .xlsx", "导出 .csv" };
+    for (int i = 0; i < 4; i++) {
+        GtkWidget *b = gtk_button_new_with_label(LBLS[i]);
+        if (i == 0) gtk_style_context_add_class(gtk_widget_get_style_context(b), "sholuna-accent");
+        gtk_widget_set_sensitive(b, ctx->rows > 0 && ctx->cols > 0);
+        g_object_set_data(G_OBJECT(b), "mode", GINT_TO_POINTER(i));
+        g_signal_connect(b, "clicked", G_CALLBACK(tbl_btn_cb), ctx);
+        gtk_box_pack_start(GTK_BOX(hb), b, FALSE, FALSE, 0);
+    }
+    g_signal_connect(win, "destroy", G_CALLBACK(tbl_destroy), ctx);
+    gtk_box_pack_start(GTK_BOX(vb), hb, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(win), vb);
+    gtk_widget_show_all(win);
+
+    cairo_surface_destroy(job->surf); free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer table_thread(gpointer d) {
+    TableJob *job = d;
+    char *err = NULL;
+    char *tsv = ai_vision_chat_surface_sync(
+        job->surf,
+        "Extract the table in this image as pure TSV (tab-separated values, one row per line). Output ONLY the TSV data, no markdown fences or explanation.",
+        &err);
+    free(err);
+    if (tsv && *tsv) {
+        job->cells = parse_tsv_table(tsv, &job->rows, &job->cols);
+        free(tsv);
+    }
+    if (!job->cells) {
+        /* Offline fallback: cluster Tesseract TSV words by line and X-gap */
+        OcrWordList wl;
+        if (ocr_extract_words_sync(job->surf, &wl)) {
+            GString *gs = g_string_new("");
+            int cur_ln = -1, cur_par = -1, prev_r = -1;
+            for (int i = 0; i < wl.count; i++) {
+                OcrWord *w = &wl.words[i];
+                if (i > 0 && (w->par_id != cur_par || w->line_id != cur_ln)) {
+                    g_string_append_c(gs, '\n'); prev_r = -1;
+                } else if (prev_r >= 0) {
+                    if (w->x - prev_r >= 24) g_string_append_c(gs, '\t');
+                    else g_string_append_c(gs, ' ');
+                }
+                g_string_append(gs, w->text);
+                cur_par = w->par_id; cur_ln = w->line_id; prev_r = w->x + w->w;
+            }
+            ocr_words_free(&wl);
+            job->cells = parse_tsv_table(gs->str, &job->rows, &job->cols);
+            g_string_free(gs, TRUE);
+        }
+    }
+    g_idle_add(table_done_idle, job);
+    return NULL;
+}
+
+void ai_table_run_on_surface(cairo_surface_t *surf) {
+    if (!surf) return;
+    TableJob *job = calloc(1, sizeof(TableJob));
+    job->surf = surface_clone_rgb24(surf);
+    sholuna_notify("Sholuna 表格识别", "正在提取表格结构...");
+    g_thread_unref(g_thread_new("sholuna-table", table_thread, job));
+}

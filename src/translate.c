@@ -203,27 +203,35 @@ typedef struct {
     int pin_x, pin_y;
 } TrDialogCtx;
 
+static int cmp_u8_tr(const void *a, const void *b) {
+    return (int)(*(const uint8_t *)a) - (int)(*(const uint8_t *)b);
+}
+
 static void sample_border_color(cairo_surface_t *s, int x, int y, int w, int h,
                                 double *r, double *g, double *b) {
     int sw = cairo_image_surface_get_width(s);
     int sh = cairo_image_surface_get_height(s);
     const uint8_t *d = cairo_image_surface_get_data(s);
     int st = cairo_image_surface_get_stride(s);
-    double sr = 0, sg = 0, sb = 0; int cnt = 0;
-    int y0 = y > 1 ? y - 1 : 0;
-    int y1 = y + h < sh ? y + h : sh - 1;
-    for (int xx = x; xx < x + w && xx < sw; xx += 2) {
+    uint8_t rs[256], gs[256], bs[256];
+    int cnt = 0;
+    int y0 = y > 2 ? y - 2 : 0;
+    int y1 = y + h + 1 < sh ? y + h + 1 : sh - 1;
+    int step = w > 120 ? (w / 60) : 2;
+    if (step < 1) step = 1;
+    for (int xx = x; xx < x + w && xx < sw && cnt + 2 <= 256; xx += step) {
         uint32_t p0 = *(const uint32_t *)(d + (size_t)y0 * st + (size_t)xx * 4);
         uint32_t p1 = *(const uint32_t *)(d + (size_t)y1 * st + (size_t)xx * 4);
-        sr += ((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF);
-        sg += ((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF);
-        sb += (p0 & 0xFF) + (p1 & 0xFF);
-        cnt += 2;
+        rs[cnt] = (uint8_t)((p0 >> 16) & 0xFF); gs[cnt] = (uint8_t)((p0 >> 8) & 0xFF); bs[cnt] = (uint8_t)(p0 & 0xFF); cnt++;
+        rs[cnt] = (uint8_t)((p1 >> 16) & 0xFF); gs[cnt] = (uint8_t)((p1 >> 8) & 0xFF); bs[cnt] = (uint8_t)(p1 & 0xFF); cnt++;
     }
     if (!cnt) { *r = *g = *b = 1.0; return; }
-    *r = sr / (cnt * 255.0);
-    *g = sg / (cnt * 255.0);
-    *b = sb / (cnt * 255.0);
+    qsort(rs, (size_t)cnt, 1, cmp_u8_tr);
+    qsort(gs, (size_t)cnt, 1, cmp_u8_tr);
+    qsort(bs, (size_t)cnt, 1, cmp_u8_tr);
+    *r = rs[cnt / 2] / 255.0;
+    *g = gs[cnt / 2] / 255.0;
+    *b = bs[cnt / 2] / 255.0;
 }
 
 static void tr_inplace_pin_cb(GtkButton *btn, gpointer d) {
@@ -245,29 +253,38 @@ static void tr_inplace_pin_cb(GtkButton *btn, gpointer d) {
         OcrLine *ol = &ctx->lines.lines[idx];
         double br, bg, bb;
         sample_border_color(ctx->surf, ol->x, ol->y, ol->w, ol->h, &br, &bg, &bb);
-        cairo_set_source_rgb(cr, br, bg, bb);
-        cairo_rectangle(cr, ol->x - 2, ol->y - 1, ol->w + 4, ol->h + 2);
+        /* Feathered median background patch (cleanly erases source line without sharp box seam) */
+        cairo_set_source_rgba(cr, br, bg, bb, 0.96);
+        cairo_rectangle(cr, ol->x - 3, ol->y - 2, ol->w + 6, ol->h + 4);
         cairo_fill(cr);
 
         double lum = 0.299 * br + 0.587 * bg + 0.114 * bb;
         cairo_set_source_rgb(cr, lum > 0.55 ? 0.08 : 0.96, lum > 0.55 ? 0.08 : 0.97, lum > 0.55 ? 0.12 : 0.99);
 
         PangoLayout *lo = pango_cairo_create_layout(cr);
-        int fs = (int)(ol->h * 0.72);
-        if (fs < 10) fs = 10;
-        if (fs > 42) fs = 42;
+        int max_w = ol->w > 24 ? ol->w + 16 : cairo_image_surface_get_width(ctx->surf) - ol->x;
+        pango_layout_set_width(lo, max_w * PANGO_SCALE);
+        pango_layout_set_wrap(lo, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_text(lo, line, -1);
+
+        int fs_lo = 8, fs_hi = (int)(ol->h * 0.85);
+        if (fs_hi < 10) fs_hi = 10;
+        if (fs_hi > 40) fs_hi = 40;
+        int best_fs = fs_lo;
         char fdesc[64];
-        snprintf(fdesc, sizeof(fdesc), "Noto Sans CJK SC %d", fs);
+        while (fs_lo <= fs_hi) {
+            int mid = (fs_lo + fs_hi) / 2;
+            snprintf(fdesc, sizeof(fdesc), "Noto Sans CJK SC %d", mid);
+            PangoFontDescription *fd = pango_font_description_from_string(fdesc);
+            pango_layout_set_font_description(lo, fd);
+            int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
+            pango_font_description_free(fd);
+            if (th <= ol->h + 4) { best_fs = mid; fs_lo = mid + 1; }
+            else { fs_hi = mid - 1; }
+        }
+        snprintf(fdesc, sizeof(fdesc), "Noto Sans CJK SC %d", best_fs);
         PangoFontDescription *fd = pango_font_description_from_string(fdesc);
         pango_layout_set_font_description(lo, fd);
-        pango_layout_set_text(lo, line, -1);
-        int tw = 0, th = 0;
-        pango_layout_get_pixel_size(lo, &tw, &th);
-        if (tw > ol->w + 16 && ol->w > 20) {
-            double ratio = (double)(ol->w + 12) / (double)tw;
-            pango_font_description_set_size(fd, (int)(fs * ratio * PANGO_SCALE));
-            pango_layout_set_font_description(lo, fd);
-        }
         cairo_move_to(cr, ol->x, ol->y + 1);
         pango_cairo_show_layout(cr, lo);
         pango_font_description_free(fd);

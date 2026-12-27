@@ -1,19 +1,19 @@
 # Sholuna
 
-**Pure C11 lossless screenshot, Pin-to-screen, scrolling capture, screen recorder, pure-C QR decoder, offline OCR & AI translate suite for Linux X11.**
+**Pure C11 lossless screenshot, Pin-to-screen, vertical/horizontal scrolling capture, audio+annotation screen recorder, pure-C QR/barcode decoder, offline OCR, AI Formula/Table/Translate & visual gallery suite for Linux X11.**
 
 > Native open-source screenshot & floating Pin suite written from scratch in pure C for Linux X11 desktops.
 >
-> 从零编写的纯 C 原生 Linux X11 高清无损截图、贴图、长截图、录屏与 OCR 工具。
+> 从零编写的纯 C 原生 Linux X11 高清无损截图、贴图、纵/横向长截图、音画录屏、公式表格识别与图库工具。
 
 ---
 
 ## Why `Sholuna`?
 
-- **~298 KB stripped native ELF binary** (`gcc -O2 -s`), **~17 MB anonymous heap / ~28 MB initial RSS** (`malloc_trim(0)` reclamation) — zero Python, zero Electron, zero Qt runtime bloat.
-- **Native X11 `XGrabKey` global hotkeys**: Built directly into `sholuna daemon` (no `xbindkeys` required), editable from Preferences → 快捷键 or `~/.config/sholuna/config.ini`.
+- **~419 KB stripped native ELF binary** (`gcc -O2 -s`), **~5.4 MB anonymous heap / ~28 MB RSS** (`malloc_trim(0)` reclamation) — zero Python, zero Electron, zero Qt runtime bloat.
+- **Native X11 `XGrabKey` global hotkeys**: Built directly into `sholuna daemon` (no `xbindkeys` required), editable from Preferences → 快捷键 or `~/.config/sholuna/config.ini`, with optional fullscreen app/game guard (`_NET_WM_STATE_FULLSCREEN`).
 - **Single Copy button, smart per-app X11 clipboard (`COPY_MODE_AUTO` + `INCR`)**: Inspects the pasting window's `WM_CLASS` / `_NET_WM_PID` on every `SelectionRequest`. Chat apps that re-compress bitmaps (WeChat / QQ / Feishu / DingTalk / wxwork) automatically receive **only** `text/uri-list` + `x-special/gnome-copied-files` (omitting `image/png`) so they send the **lossless `.png` file**; browsers, editors & other apps receive **bit-exact lossless `image/png`** (with ICCCM `INCR` chunked transfer for large 2× PNGs).
-- **Bit-exact lossless capture**: Direct X11 `MIT-SHM` framebuffer capture encoded with `libpng` (8-bit RGB or un-premultiplied 32-bit RGBA with `sRGB` and `pHYs` DPI metadata).
+- **Bit-exact lossless capture**: Direct X11 `MIT-SHM` framebuffer capture encoded with `libpng` (8-bit RGB or un-premultiplied 32-bit RGBA with `sRGB` and `pHYs` DPI metadata), plus multi-format export (`PNG` / `JPEG` / `WebP` / `AVIF` / `BMP` / `PDF`).
 
 ---
 
@@ -21,53 +21,54 @@
 
 | Module | Capabilities |
 | :--- | :--- |
-| **Native Global Hotkeys** | Built-in X11 `XGrabKey` daemon (`src/hotkey.c`), handles Lock/NumLock masks, conflict detection & live reload from Preferences |
-| **Smart Capture** | MIT-SHM X11 root capture, async snapshot saving (~48–50ms launch), override-redirect `GTK_WINDOW_POPUP` + `XGrabKeyboard` instant focus, true Z-order `_NET_CLIENT_LIST_STACKING` window detection (`_NET_CURRENT_DESKTOP` filtered), **pure-C pixel-level UI element detector** (`src/detect.c`, ~11–12ms across Electron/browser/chat/GTK apps: XY-Cut structural split + rounded/sharp geometric H/V L-corner card detector + local-contrast filled-element detector), mouse-wheel & `[`/`]` parent/child hierarchy stepping, 3-mode `Tab` cycle (`Smart Element` → `Window Only` → `Free Crosshair`), 8-handle + border-edge resize, dynamic semantic cursors, `W/A/S/D` 1px cursor nudge, Arrow move / `Shift` shrink / `Ctrl` expand, `R` repeat last region, delayed countdown (`sholuna delay`), 5-frame fullscreen snapshot history (`,` / `.`) |
-| **Magnifier & Color Picker** | Crosshair guide lines + 11×11 nearest-neighbor 12× pixel loupe (`Alt` toggles) with pixel grid, crosshair bars & shortcut footer, live `HEX` / `RGB` / `HSL` (`Shift` cycles, `C` copies color, `Alt+C` copies coordinates) |
-| **Beautify & 2× Upscale** | One-click rounded corners + 3-pass Gaussian drop shadow (`B`) with transparent RGBA PNG export (alpha preserved when pinned) or gradient backdrop; native separable **Lanczos-3 + unsharp mask** 2× crisp upscale (192 DPI) |
-| **14 Vector Annotations** | Frosted 40px toolbar with rounded active pills & hover tooltips; smooth quadratic Bézier Pen/Highlighter, subtle drop shadows & rounded Rect; **non-destructive outside clicks, selection box with corner/endpoint resize handles, live recolor/rethickness/fill, double-click text re-edit & auto-growing multiline `GtkTextView`** (`Ctrl+Enter` commits); Select/Move (`Ctrl+E`/`V`), Rect/Ellipse (`Shift+1`/`1`), Line (`Shift+2`/`2`), Arrow (`Shift+3`/`3`), Auto-Number ① (`Shift+4`/`4`), Pen (`Shift+5`/`5`), Highlighter (`Shift+6`/`6`), Mosaic/Blur (`Shift+7`/`7`), Text (`Shift+8`/`8`), Eraser (`Shift+9`/`9`), Spotlight (`Shift+0`/`0`), Magnifier Callout (`Shift+=`/`M`), `Ctrl+Z/Y`, `Ctrl+Shift+Z` Clear All, `Delete`/`BackSpace` |
-| **Floating Pin (`贴图`)** | Alpha-preserving `ARGB32` pins, **direct text selection on Pin** via background TSV OCR (I-beam cursor, highlight & `Ctrl+C`), soft rounded RGBA drop shadow (`Y`), wheel zoom (`10%–500%`, `=`/`-`), `Ctrl+wheel` opacity, `1/2` rotate ±90°, `3/4` flip H/V, `5` grayscale, `6` invert, `7/8` brightness ±10%, `0` reset, `R`/double-click thumbnail, `L` lock, `H` hide marks, `V` hide others, `Tab` switch pin, `X` click-through, `Ctrl+V` replace from clipboard, `Ctrl+D`/`Shift+Esc` permanent destroy, Trash restore (`Ctrl+3`), **5 FPS live region mirror pin**, `Shift+Drag` lossless PNG file drag-out, drag-in local images, **tracking edit bar with full tools, 6 colors & 3 thicknesses** (`Space`/`E`) |
-| **Pure-C QR Decoder** | Zero external deps (`src/qr.c`): integral-image adaptive threshold, `1:1:3:1:1` finder detection, 8×8 homography, BCH(15,5) format correction, ISO/IEC 18004 Versions 1–10 block de-interleaving & **GF(256) Reed-Solomon** ECC (Byte/UTF-8, Alphanumeric, Numeric). Auto-shows Copy/Open banner after selection |
-| **Scrolling Long Screenshot** | Dynamic `diffROI` (ignores blinking carets & moving scrollbars), texture `cmpMask`, hybrid **1:1 row-signature + 1/2-scale pyramid** matcher refined at 1:1 native RGB (`ΔRGB > 6`), static left-sidebar freeze/extension, auto-detected right scrollbar track cleanup, **scroll-back auto-trim**, non-overlapping auto-fitted side preview popup, smooth `XTest` auto-scroll (`A`) + manual scroll, `Space`/`Enter` finish |
-| **Area Screen Recorder** | Lossless temp `.mkv` capture via `ffmpeg x11grab`, **XInput2** live keystroke pill & mouse click ripples, **post-record preview & start/end trim window**, exports palette-optimized **GIF**, **H.264 MP4**, **lossless RGB MP4**, or **animated WebP** and auto-copies as lossless file URI |
-| **Offline OCR & AI Translate** | `tesseract chi_sim+eng` (`--oem 1 --dpi 300`) with **auto dark-mode luminance inversion, adaptive ink-band height scaling** & TSV word bounding boxes; OpenAI-compatible AI translation (`Ctrl+Q`) with editable dialog and **in-place background-sampled overlay Pin** |
-| **System UI** | Ayatana AppIndicator tray menu, screenshot history submenu, optional draggable **44×44 quick-capture floating ball** (`sholuna ball`), unified dark-frosted GTK3 CSS theme, 6-tab sidebar Preferences with editable hotkeys |
+| **Native Global Hotkeys** | Built-in X11 `XGrabKey` daemon (`src/hotkey.c`), handles Lock/NumLock masks, conflict detection, live reload & optional fullscreen auto-disable (`_NET_WM_STATE_FULLSCREEN`) |
+| **Hybrid Smart Capture** | MIT-SHM X11 root capture (~52ms launch), override-redirect `GTK_WINDOW_POPUP` + `XGrabKeyboard`, Z-order `_NET_CLIENT_LIST_STACKING` window detection, **AT-SPI2 (`8ms` budget, depth ≤ 6) + pure-C pixel UI element fusion** (`src/detect.c`: XY-Cut, rounded/sharp geometric L-corners, filled contrast boxes & borderless toolbar micro-icon clusters), **custom capture shapes (`F`: Rect / RoundRect / Ellipse / Freehand Lasso)**, **preset sizes (`Shift+F`)**, double-click element instant copy, wheel & `[`/`]` parent/child stepping, `Tab` mode cycle, 8-handle resize, `W/A/S/D` 1px nudge, `R` repeat last region, delayed countdown, 5-frame snapshot ring (`,` / `.`) |
+| **Magnifier & Color Picker** | Crosshair guide lines + 11×11 nearest-neighbor 12× pixel loupe (`Alt` toggles) with pixel grid & shortcut footer, live `HEX` / `RGB` / `HSL` (`Shift` cycles, `C` copies color, `Alt+C` copies coordinates) |
+| **6-Format Export, Beautify & 2× Upscale** | `PNG` (`libpng`), `JPEG` / `WebP` / `AVIF` / `BMP` (`gdk-pixbuf` + Glycin), single & multi-page `PDF` (`cairo-pdf`), filename template expansion; **8 Beautify presets (`Shift+B` cycles, `B` toggles)** incl. rounded corners + 3-pass Gaussian shadow, gradient cards & **macOS window mockup (traffic lights + corner watermark)**; native separable **Lanczos-3 + unsharp mask** 2× crisp upscale (192 DPI) |
+| **17+ Vector Annotations** | Frosted toolbar with `hidden_tools_mask` customization & contextual subbars: Select/Move (`Ctrl+E`/`V`), Rect/Ellipse (`Shift+1`/`1`), Line (`Shift+2`/`2`), **Polyline**, Arrow (`Shift+3`/`3`), **Quadratic Bézier Curve Arrow (3 draggable handles)**, **dashed stroke & double-arrow styles**, Auto-Number ① (`Shift+4`/`4`), smooth Pen (`Shift+5`/`5`), Highlighter rect/brush (`Shift+6`/`6`), **5-level Mosaic/Blur (box + brush) & 1-click Auto-Mosaic PII** (`Shift+7`/`7`), **rich styled Text** (font, Bold, Italic, Outline, bg pill; `Shift+8`/`8`), **true partial stroke Eraser** (`Shift+9`/`9`), Spotlight (`Shift+0`/`0`), Magnifier Callout (`Shift+=`/`M`), `Ctrl+Z/Y`, `Ctrl+Shift+Z` Clear All, `Delete`/`BackSpace` |
+| **Floating Pin (`贴图`)** | Alpha-preserving `ARGB32` pins, **direct OCR text selection on Pin**, **Pin Groups** (`默认`/`参考`/`待办`/custom), **19-tool tracking edit bar**, **In-Pin Crop (`K`)**, **Merge Visible Pins** (H/V), **animated GIF/WebP playback (`Space` pause/play)**, **Markdown Pango card rendering**, **Whiteboard Pin (`800×520`)**, configurable border hex/width, soft drop shadow (`Y`), wheel zoom (`10%–500%`), opacity, rotate/flip/grayscale/invert/brightness, lock, hide marks/others, click-through, Trash restore (`Ctrl+3`), **5 FPS live region mirror pin**, `Shift+Drag` lossless PNG drag-out, Formula/Table/Custom Actions context menus |
+| **Pure-C QR & 1D Barcode** | Zero external deps (`src/qr.c`): integral-image adaptive threshold, `1:1:3:1:1` finder detection, 8×8 homography, BCH(15,5) & BCH(18,6) decoding, **ISO/IEC 18004 QR Versions 1–40** with **GF(256) Reed-Solomon** ECC, plus **1D Code 128 (A/B/C) & EAN-13 / UPC-A**; unified detection banner + **QR generator** (`dlopen("libqrencode.so.4")`) |
+| **Vertical & Horizontal Longshot** | Hybrid 1:1 row-signature + 1/2-scale pyramid + texture `cmpMask` matcher (`ΔRGB > 6`), **Vertical & Horizontal scrolling** (`纵向`/`横向` HUD toggle, XTest wheel), static sidebar freeze, **dynamic mid-scroll sticky header guard**, right scrollbar cleanup, scroll-back auto-trim, auto-fitted live preview popup, **`surface_auto_trim_margins()`** & post-longshot **Crop / Split PNG / Multi-page PDF** dialog |
+| **Area Screen Recorder** | Lossless multi-segment `.mkv` capture via `ffmpeg x11grab`, **PipeWire/PulseAudio System Audio + Mic** mixing (`amix`, AAC/FLAC), **Pause/Resume** (lossless `-f concat -c copy`), **Live Drawing overlay**, **Webcam PiP** (`/dev/video*`, auto-disabled when absent), XInput2 keystroke pill & click ripples, **post-record preview with start/end trim & spatial Crop**, exports **GIF**, **H.264 MP4**, **lossless RGB MP4**, **animated WebP**, or **APNG** |
+| **Offline OCR, Formula, Table & AI Translate** | `tesseract chi_sim+eng` (`--oem 1 --dpi 300`) with dark-mode luminance inversion, adaptive ink scaling & TSV boxes; OpenAI-compatible Vision API (`src/ai_vision.c`) for **Formula Recognition** (pure-C `LaTeX` → `Typst` / `AsciiMath` / `MathML`), **Table Recognition** (Vision API + offline Tesseract TSV fallback → `GtkTreeView`, TSV/MD copy, `.csv` & pure-C `.xlsx` OpenXML ZIP via `zlib`), and **layout-aware AI Translate** (`Ctrl+Q`, median border sampling + binary-searched word-wrap font fitting) |
+| **Gallery, Custom Actions & System UI** | Dark 2-tab **Visual History & Pin/Group Gallery** (`860×560`, search filter, thumbnail grid); **Custom Actions** (`~/.config/sholuna/actions.ini`, `{file}/{dir}/{w}/{h}` shell-quoted templates + GUI editor); Ayatana AppIndicator tray menu, draggable `44×44` quick-capture ball, unified dark-frosted GTK3 CSS & **7-tab sidebar Preferences** (`常规` / `截图与美化` / `贴图` / `长截图与录屏` / `OCR 与 AI 翻译` / `快捷键` / `自定义动作`) |
 
 ---
 
 ## Dependencies / 依赖安装
 
-Runtime tools used on demand: `tesseract` (+ `chi_sim`/`eng` traineddata), `ffmpeg`, `ffprobe`, `curl`, `notify-send`, `xdg-open`.
+Runtime tools used on demand: `tesseract` (+ `chi_sim`/`eng` traineddata), `ffmpeg`, `ffprobe`, `curl`, `notify-send`, `xdg-open`, `pactl` (PipeWire/PulseAudio audio recording), and optional `libqrencode.so.4` (`qrencode` for QR generation & self-test #16).
 
 ### Fedora
 ```bash
 sudo dnf install gcc make pkg-config \
-  gtk3-devel cairo-devel pango-devel libpng-devel \
+  gtk3-devel cairo-devel pango-devel libpng-devel zlib-devel \
   libX11-devel libXext-devel libXfixes-devel libXrandr-devel \
   libXcomposite-devel libXtst-devel libXi-devel \
-  libayatana-appindicator-gtk3-devel \
-  tesseract tesseract-langpack-chi_sim tesseract-langpack-eng ffmpeg curl libnotify
+  at-spi2-core-devel libayatana-appindicator-gtk3-devel \
+  tesseract tesseract-langpack-chi_sim tesseract-langpack-eng \
+  ffmpeg curl libnotify pulseaudio-utils qrencode-libs
 ```
 
 ### Ubuntu / Debian
 ```bash
 sudo apt install build-essential pkg-config \
-  libgtk-3-dev libcairo2-dev libpango1.0-dev libpng-dev \
+  libgtk-3-dev libcairo2-dev libpango1.0-dev libpng-dev zlib1g-dev \
   libx11-dev libxext-dev libxfixes-dev libxrandr-dev \
   libxcomposite-dev libxtst-dev libxi-dev \
-  libayatana-appindicator3-dev \
-  tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng ffmpeg curl libnotify-bin
+  libatspi2.0-dev libayatana-appindicator3-dev \
+  tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng \
+  ffmpeg curl libnotify-bin pulseaudio-utils libqrencode4
 ```
 
 ### Arch Linux
 ```bash
-sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng \
+sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng zlib \
   libx11 libxext libxfixes libxrandr libxcomposite libxtst libxi \
-  libayatana-appindicator tesseract tesseract-data-chi_sim tesseract-data-eng \
-  ffmpeg curl libnotify
+  at-spi2-core libayatana-appindicator \
+  tesseract tesseract-data-chi_sim tesseract-data-eng \
+  ffmpeg curl libnotify libpulse qrencode
 ```
-
-*(Optional for self-test #5 QR encoding verification: `qrencode` / `libqrencode.so.4`.)*
 
 ---
 
@@ -77,7 +78,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # Runs 11/11 built-in automated self-tests
+make test       # Runs 18/18 built-in automated self-tests
 make install    # Installs binary, icon & desktop entry to ~/.local
 ```
 
@@ -91,14 +92,17 @@ sholuna daemon
 ## CLI Usage & Default Hotkeys
 
 ```bash
+sholuna daemon                 # Start background tray + X11 hotkey + IPC daemon
 sholuna snip | snip-copy | delay [sec] | pin | restore-pin | pin-window
 sholuna long | record | ocr | translate | color | ball
+sholuna gallery | whiteboard | formula | table | qrgen | action <name>
 sholuna close-pins | toggle-pins | toggle-hotkeys | unclickthrough | quit
-sholuna full [--auto|--file|--image] [--2x] [--beautify] [output.png]
-sholuna copy <path>           # Smart lossless copy (chat URI / app PNG)
-sholuna copy-file <path>      # Force file URI only
-sholuna copy-image <path>     # Force PNG bytes only
-sholuna --self-test
+sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [output]
+sholuna copy <path>            # Smart lossless copy (chat URI / app PNG)
+sholuna copy-file <path>       # Serve lossless PNG file URI only
+sholuna copy-image <path>      # Serve lossless PNG image bytes only
+sholuna --self-test            # Run automated verification suite (18/18)
+sholuna --version
 ```
 
 Default global hotkeys (grabbed natively by `sholuna daemon` via X11 `XGrabKey`; editable in Preferences → 快捷键):
@@ -108,22 +112,22 @@ Default global hotkeys (grabbed natively by `sholuna daemon` via X11 `XGrabKey`;
 | `Ctrl+1` | Interactive lossless screenshot (anti-compression default) |
 | `Alt+1` | Delayed screenshot (default 3s) |
 | `Ctrl+Alt+1` | Capture & immediately copy |
-| `Ctrl+2` | Pin clipboard image / text / HEX color card |
+| `Ctrl+2` | Pin clipboard image / text / Markdown / HEX color card |
 | `Ctrl+3` | Restore last closed pin |
 | `Alt+2` | Close all unlocked pins (to restore trash) |
 | `Ctrl+Shift+2` | Show / hide all floating pins |
 | `Ctrl+Alt+O` | Area offline Chinese + English OCR |
-| `Ctrl+Alt+G` | Area GIF / MP4 / WebP recorder |
+| `Ctrl+Alt+G` | Area GIF / MP4 / WebP / APNG recorder |
 | `Ctrl+Alt+Q` | AI screenshot translation (+ in-place pin) |
 
 Inside capture overlay:
-- **Tools**: `Ctrl+E`/`V` Select/Move, `Shift+1`/`1` Rect↔Ellipse, `Shift+2`/`2` Line, `Shift+3`/`3` Arrow, `Shift+4`/`4` Number, `Shift+5`/`5` Pen, `Shift+6`/`6` Highlighter, `Shift+7`/`7` Mosaic↔Blur, `Shift+8`/`8` Text, `Shift+9`/`9` Eraser, `Shift+0`/`0` Spotlight, `Shift+=`/`M` Magnifier.
-- **Actions**: `L` Longshot, `G` Record, `Shift+C`/`O` OCR, `Ctrl+Q` AI Translate, `Q` QR, `B` Beautify, `Tab`/`Ctrl+T` Pin, `Ctrl+S` Save, `Ctrl+Shift+S` Quick Save, `Ctrl+C`/`Enter` Copy, `Ctrl+Shift+C` Anti-compress file copy, `Ctrl+Alt+C` PNG image copy, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` Undo/Redo/Clear, `Space` Hide/Show toolbar, `Esc`/`Ctrl+W` Cancel.
-- **Precision**: `W/A/S/D` 1px cursor nudge (before select), `R` repeat last region, scroll-wheel / `[`/`]` parent/child element stepping, `Tab` 3-mode cycle (`Smart Element` / `Window Only` / `Free`, before select), Arrow move / `Shift+Arrow` shrink / `Ctrl+Arrow` expand, `,`/`.` snapshot history, `Alt` toggle loupe, `Shift` cycle color format, `C` copy color, `Alt+C` copy coords.
+- **Tools**: `Ctrl+E`/`V` Select/Move, `Shift+1`/`1` Rect↔Ellipse, `Shift+2`/`2` Line, `Shift+3`/`3` Arrow, `Shift+4`/`4` Number, `Shift+5`/`5` Pen, `Shift+6`/`6` Highlighter, `Shift+7`/`7` Mosaic↔Blur, `Shift+8`/`8` Text, `Shift+9`/`9` Eraser, `Shift+0`/`0` Spotlight, `Shift+=`/`M` Magnifier (+ toolbar buttons for Polyline, Curve Arrow, Formula `Σ`, Table `田`).
+- **Actions**: `L` Longshot, `G` Record, `Shift+C`/`O` OCR, `Ctrl+Q` AI Translate, `Q` QR/Barcode, `B` Beautify, `Shift+B` Cycle Beautify Preset, `Tab`/`Ctrl+T` Pin, `Ctrl+S` Multi-format Save, `Ctrl+Shift+S` Quick Save, `Ctrl+C`/`Enter` Copy, `Ctrl+Shift+C` Anti-compress file copy, `Ctrl+Alt+C` PNG image copy, `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` Undo/Redo/Clear, `Space` Hide/Show toolbar, `Esc`/`Ctrl+W` Cancel.
+- **Precision**: `F` Cycle capture shape (Rect/RoundRect/Ellipse/Lasso), `Shift+F` Cycle preset size, double-click highlighted element to copy, `W/A/S/D` 1px cursor nudge, `R` repeat last region, scroll-wheel / `[`/`]` parent/child element stepping, `Tab` mode cycle (before select), Arrow move / `Shift+Arrow` shrink / `Ctrl+Arrow` expand, `,`/`.` snapshot history, `Alt` toggle loupe, `Shift` cycle color format, `C` copy color, `Alt+C` copy coords.
 
 Inside floating Pin:
-- **Transforms**: `1`/`2` rotate ±90°, `3`/`4` flip H/V, `5` grayscale, `6` invert, `7`/`8` brightness ±10%, `0` reset, `=`/`-` zoom ±10%, Arrow move 1px.
-- **State**: `Space`/`E` annotate, `R`/double-click thumbnail, `L` lock, `H` hide marks, `Y` shadow, `V` hide other pins, `Tab` switch pin, `X` click-through, `Ctrl+V` replace from clipboard, `Ctrl+Shift+S` quick save, `Ctrl+Shift+P` preferences, `Esc`/`Ctrl+W` close to trash, `Ctrl+D`/`Shift+Esc`/`Delete` permanently destroy.
+- **Transforms**: `1`/`2` rotate ±90°, `3`/`4` flip H/V, `5` grayscale, `6` invert, `7`/`8` brightness ±10%, `0` reset, `=`/`-` zoom ±10%, `K` in-pin crop, Arrow move 1px.
+- **State**: `Space` annotate (or pause/play animated GIF/WebP), `E` annotate, `R`/double-click thumbnail, `L` lock, `H` hide marks, `Y` shadow, `V` hide other pins, `Tab` switch pin, `X` click-through, `Ctrl+V` replace from clipboard, `Ctrl+Shift+S` quick save, `Ctrl+Shift+P` preferences, `Esc`/`Ctrl+W` close to trash, `Ctrl+D`/`Shift+Esc`/`Delete` permanently destroy.
 
 ---
 
@@ -131,24 +135,27 @@ Inside floating Pin:
 
 ```text
 src/
-├── sholuna.h      # Shared types, config struct, module APIs
-├── main.c         # Unix-socket IPC daemon, CLI & 11-part --self-test suite
-├── hotkey.c       # Native X11 XGrabKey global hotkey engine (zero xbindkeys)
+├── sholuna.h      # Shared types, config struct, module APIs (v4.0.0)
+├── main.c         # Unix-socket IPC daemon, CLI & 18-part --self-test suite
+├── hotkey.c       # Native X11 XGrabKey engine + fullscreen active-window guard
 ├── theme.c        # Unified dark-frosted GTK3 CSS & draggable quick-capture ball
-├── config.c       # Atomic INI config loader/saver & capture history manager
+├── config.c       # Atomic INI config loader/saver & multi-format history scanner
+├── actions.c      # Custom Actions loader/runner ({file}/{dir}/{w}/{h}) & editor
 ├── capture.c      # MIT-SHM X11 capture, window rect probing & 5-frame snapshot ring
-├── detect.c       # Pure-C pixel UI element detector (XY-Cut, geometric H/V corners & contrast boxes)
-├── png_io.c       # libpng RGB/RGBA encoder, Lanczos-3 2× upscale & Gaussian beautify
+├── detect.c       # Hybrid AT-SPI2 (8ms cap) + pure-C pixel UI element detector
+├── png_io.c       # libpng/Glycin/cairo-pdf export, shape masks, Lanczos-3 & 8 beautify presets
 ├── clipboard.c    # Native X11 smart per-app SelectionRequest + INCR clipboard owner
-├── qr.c           # Pure-C ISO/IEC 18004 QR decoder (GF(256) Reed-Solomon ECC)
-├── annotate.c     # 14 non-destructive vector annotations + unified spotlight veil
+├── qr.c           # Pure-C ISO/IEC 18004 QR v1–40 + Code128/EAN-13/UPC-A + QR gen
+├── annotate.c     # 17+ vector annotations, Bezier arrows, styled text & partial stroke eraser
 ├── ocr.c          # Tesseract LSTM wrapper (dark-mode invert, adaptive scaling, TSV boxes)
-├── translate.c    # OpenAI-compatible AI translate + in-place background-sampled Pin
-├── overlay.c      # Fullscreen capture overlay, loupe, QR banner, toolbar & countdown
-├── pin.c          # Floating pins: direct OCR text selection, filters, trash, live 5 FPS mirror
-├── longshot.c     # Scrolling stitcher (+ scroll-back trim) & side thumbnail preview
-├── recorder.c     # ffmpeg x11grab + XInput2 keymouse FX + post-record trim dialog
-└── tray.c         # Ayatana AppIndicator tray & 6-tab sidebar Preferences (editable hotkeys)
+├── ai_vision.c    # OpenAI-compatible Vision API: Formula (LaTeX/Typst/AsciiMath/MathML) & Table (.xlsx/CSV/MD)
+├── translate.c    # Layout-aware AI translate (median bg sampling + binary-searched wrap)
+├── overlay.c      # Fullscreen overlay, shapes, auto-mosaic, subbars, loupe & QR/barcode banner
+├── pin.c          # Floating pins: groups, 19-tool bar, crop, merge, GIF/WebP, Markdown, whiteboard
+├── longshot.c     # Vertical/horizontal pyramid+cmpMask stitcher, sticky guard, crop/split/PDF
+├── recorder.c     # ffmpeg x11grab + Pulse/PipeWire audio + pause/resume + draw + webcam + APNG/crop
+├── gallery.c      # Dark 2-tab Visual History & Pin/Group Manager window
+└── tray.c         # Ayatana AppIndicator tray & 7-tab sidebar Preferences
 ```
 
 ## License

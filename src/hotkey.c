@@ -150,6 +150,34 @@ static gboolean hotkey_dispatch_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static bool active_window_is_fullscreen(void) {
+    Display *dpy = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+    if (!dpy) return false;
+    Atom a_active = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    Atom a_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    Atom a_fs = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+    Atom actual = None; int fmt = 0; unsigned long nitems = 0, bytes = 0;
+    unsigned char *prop = NULL;
+    Window active = None;
+    if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), a_active, 0, 1, False,
+                           AnyPropertyType, &actual, &fmt, &nitems, &bytes, &prop) == Success && prop) {
+        if (nitems >= 1) active = *(Window *)prop;
+        XFree(prop);
+    }
+    if (!active || app_is_own_window(active)) return false;
+    prop = NULL; nitems = 0;
+    bool fs = false;
+    if (XGetWindowProperty(dpy, active, a_state, 0, 16, False, AnyPropertyType,
+                           &actual, &fmt, &nitems, &bytes, &prop) == Success && prop) {
+        Atom *atoms = (Atom *)prop;
+        for (unsigned long i = 0; i < nitems; i++) {
+            if (atoms[i] == a_fs) { fs = true; break; }
+        }
+        XFree(prop);
+    }
+    return fs;
+}
+
 static GdkFilterReturn hotkey_x11_filter(GdkXEvent *xevent, GdkEvent *event, gpointer data) {
     (void)event; (void)data;
     if (!g_app.cfg.hotkeys_enabled) return GDK_FILTER_CONTINUE;
@@ -160,6 +188,9 @@ static GdkFilterReturn hotkey_x11_filter(GdkXEvent *xevent, GdkEvent *event, gpo
     for (int i = 0; i < HK_COUNT; i++) {
         if (g_slots[i].grabbed && g_slots[i].keycode == xev->xkey.keycode &&
             g_slots[i].mods == st) {
+            if (g_app.cfg.hk_disable_fullscreen && active_window_is_fullscreen()) {
+                return GDK_FILTER_CONTINUE;
+            }
             if (!g_app.overlay_active) {
                 g_timeout_add(30, hotkey_dispatch_idle, GINT_TO_POINTER(i));
             }

@@ -1,5 +1,6 @@
 #include "sholuna.h"
 
+#include <atspi/atspi.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -567,6 +568,200 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
     free(raw); free(fg); free(vis); free(qx); free(qy);
 }
 
+/* Pass D: compact borderless icon/button clusters inside narrow toolbars/headers */
+static void detect_toolbar_icons_in_strip(const uint8_t *data, int stride, Rect strip,
+                                          Rect win_rect, int z_group, WinRectList *list) {
+    if (strip.h > 64 || strip.w < 96 || list->count >= MAX_WIN_RECTS - 8) return;
+    int w = strip.w, h = strip.h;
+    /* Find dominant background color along top/bottom row of strip */
+    uint32_t bg = get_px(data, stride, strip.x + 2, strip.y + 2);
+    int bgr = (int)((bg >> 16) & 0xFFu), bgg = (int)((bg >> 8) & 0xFFu), bgb = (int)(bg & 0xFFu);
+
+    int *col_ink = calloc((size_t)w, sizeof(int));
+    if (!col_ink) return;
+    for (int x = 0; x < w; x++) {
+        int ink = 0;
+        for (int y = 4; y < h - 4; y++) {
+            if (rgb_max_diff_ref(get_px(data, stride, strip.x + x, strip.y + y), bgr, bgg, bgb) >= 18)
+                ink++;
+        }
+        col_ink[x] = ink;
+    }
+
+    int x = 0;
+    while (x < w && list->count < MAX_WIN_RECTS - 4) {
+        while (x < w && col_ink[x] < 2) x++;
+        if (x >= w) break;
+        int sx = x;
+        int gap = 0;
+        while (x < w) {
+            if (col_ink[x] >= 2) { gap = 0; x++; }
+            else if (++gap <= 3) x++;
+            else break;
+        }
+        int ex = x - gap;
+        int cw = ex - sx;
+        if (cw >= 12 && cw <= 56) {
+            int y0 = h, y1 = -1;
+            for (int cy = 2; cy < h - 2; cy++) {
+                for (int cx = sx; cx < ex; cx++) {
+                    if (rgb_max_diff_ref(get_px(data, stride, strip.x + cx, strip.y + cy),
+                                         bgr, bgg, bgb) >= 18) {
+                        if (cy < y0) y0 = cy;
+                        if (cy > y1) y1 = cy;
+                        break;
+                    }
+                }
+            }
+            if (y1 >= y0 && (y1 - y0 + 1) >= 10 && (y1 - y0 + 1) <= 48) {
+                int pad = 4;
+                Rect box = {
+                    strip.x + sx - pad, strip.y + y0 - pad,
+                    cw + pad * 2, (y1 - y0 + 1) + pad * 2
+                };
+                push_visual_rect(list, box, strip, win_rect, z_group);
+            }
+        }
+    }
+    free(col_ink);
+}
+
+typedef struct {
+    WinRectList *list;
+    gint64 deadline_us;
+    int nodes_visited;
+    int added;
+} AtspiCtx;
+
+static bool atspi_role_useful(AtspiRole role) {
+    switch (role) {
+        case ATSPI_ROLE_PUSH_BUTTON:
+        case ATSPI_ROLE_TOGGLE_BUTTON:
+        case ATSPI_ROLE_MENU_ITEM:
+        case ATSPI_ROLE_CHECK_MENU_ITEM:
+        case ATSPI_ROLE_RADIO_MENU_ITEM:
+        case ATSPI_ROLE_CHECK_BOX:
+        case ATSPI_ROLE_RADIO_BUTTON:
+        case ATSPI_ROLE_PAGE_TAB:
+        case ATSPI_ROLE_ENTRY:
+        case ATSPI_ROLE_PASSWORD_TEXT:
+        case ATSPI_ROLE_ICON:
+        case ATSPI_ROLE_TOOL_BAR:
+        case ATSPI_ROLE_LINK:
+        case ATSPI_ROLE_COMBO_BOX:
+        case ATSPI_ROLE_SLIDER:
+        case ATSPI_ROLE_LIST_ITEM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static int find_zgroup_for_rect(const WinRectList *list, Rect r) {
+    int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    int best_z = INT_MAX;
+    for (int i = 0; i < list->count; i++) {
+        const WinRectEntry *e = &list->items[i];
+        if (e->is_child || e->z_group == INT_MAX) continue;
+        if (cx >= e->rect.x && cx < e->rect.x + e->rect.w &&
+            cy >= e->rect.y && cy < e->rect.y + e->rect.h) {
+            if (e->z_group < best_z) best_z = e->z_group;
+        }
+    }
+    return best_z;
+}
+
+static void atspi_walk(AtspiAccessible *acc, int depth, AtspiCtx *ctx) {
+    if (!acc || depth > 6 || ctx->nodes_visited >= 350 || ctx->list->count >= MAX_WIN_RECTS - 16) return;
+    if (g_get_monotonic_time() >= ctx->deadline_us) return;
+    ctx->nodes_visited++;
+
+    AtspiStateSet *ss = atspi_accessible_get_state_set(acc);
+    if (ss) {
+        gboolean showing = atspi_state_set_contains(ss, ATSPI_STATE_SHOWING);
+        g_object_unref(ss);
+        if (!showing) return;
+    }
+
+    GError *err = NULL;
+    AtspiRole role = atspi_accessible_get_role(acc, &err);
+    if (err) { g_error_free(err); return; }
+
+    if (depth >= 2 && atspi_role_useful(role)) {
+        AtspiComponent *comp = atspi_accessible_get_component_iface(acc);
+        if (comp) {
+            AtspiRect *ext = atspi_component_get_extents(comp, ATSPI_COORD_TYPE_SCREEN, &err);
+            if (!err && ext && ext->width >= 14 && ext->height >= 14 &&
+                ext->width <= 1920 && ext->height <= 1080) {
+                Rect r = { ext->x, ext->y, ext->width, ext->height };
+                int zg = find_zgroup_for_rect(ctx->list, r);
+                if (zg != INT_MAX) {
+                    bool dup = false;
+                    for (int i = 0; i < ctx->list->count; i++) {
+                        Rect e = ctx->list->items[i].rect;
+                        if (ctx->list->items[i].z_group == zg &&
+                            abs(e.x - r.x) <= 3 && abs(e.y - r.y) <= 3 &&
+                            abs(e.w - r.w) <= 3 && abs(e.h - r.h) <= 3) {
+                            dup = true; break;
+                        }
+                    }
+                    if (!dup) {
+                        ctx->list->items[ctx->list->count++] = (WinRectEntry){ r, zg, true };
+                        ctx->added++;
+                    }
+                }
+            }
+            if (err) { g_error_free(err); err = NULL; }
+            g_free(ext);
+            g_object_unref(comp);
+        }
+    }
+
+    gint n = atspi_accessible_get_child_count(acc, &err);
+    if (err) { g_error_free(err); return; }
+    if (n > 40) n = 40;
+    for (gint i = 0; i < n; i++) {
+        if (g_get_monotonic_time() >= ctx->deadline_us || ctx->nodes_visited >= 350) break;
+        AtspiAccessible *ch = atspi_accessible_get_child_at_index(acc, i, &err);
+        if (err) { g_error_free(err); err = NULL; continue; }
+        if (ch) {
+            atspi_walk(ch, depth + 1, ctx);
+            g_object_unref(ch);
+        }
+    }
+}
+
+int detect_atspi_regions(WinRectList *list) {
+    if (!list || g_app.headless_mode) return 0;
+    static bool s_inited = false;
+    static bool s_ok = false;
+    if (!s_inited) {
+        s_inited = true;
+        s_ok = (atspi_init() == 0 || atspi_init() == 1);
+    }
+    if (!s_ok) return 0;
+    AtspiAccessible *desk = atspi_get_desktop(0);
+    if (!desk) return 0;
+    AtspiCtx ctx = { list, g_get_monotonic_time() + 8000, 0, 0 };
+    GError *err = NULL;
+    gint apps = atspi_accessible_get_child_count(desk, &err);
+    if (!err) {
+        if (apps > 24) apps = 24;
+        for (gint i = 0; i < apps && g_get_monotonic_time() < ctx.deadline_us; i++) {
+            AtspiAccessible *app = atspi_accessible_get_child_at_index(desk, i, &err);
+            if (err) { g_error_free(err); err = NULL; continue; }
+            if (app) {
+                atspi_walk(app, 1, &ctx);
+                g_object_unref(app);
+            }
+        }
+    } else {
+        g_error_free(err);
+    }
+    g_object_unref(desk);
+    return ctx.added;
+}
+
 void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
     if (!surf || !list) return;
     cairo_surface_flush(surf);
@@ -641,8 +836,10 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
                                       list, owner, ow, oh);
             detect_filled_elements_in_pane(data, stride, leaves[p].rect, wr, tops[t].z_group,
                                            list, owner, ow, oh);
+            detect_toolbar_icons_in_strip(data, stride, leaves[p].rect, wr, tops[t].z_group, list);
         }
     }
 
     free(owner);
+    detect_atspi_regions(list);
 }

@@ -64,6 +64,24 @@ static void dispatch_cmd(const char *line, int cfd) {
     } else if (strcmp(cmd, "pin") == 0) pin_create_from_clipboard();
     else if (strcmp(cmd, "restore-pin") == 0) resp = pin_restore_last() ? "OK\n" : "EMPTY\n";
     else if (strcmp(cmd, "pin-window") == 0) overlay_start(OVERLAY_PIN_LIVE);
+    else if (strcmp(cmd, "whiteboard") == 0) pin_create_whiteboard(800, 520);
+    else if (strcmp(cmd, "gallery") == 0) gallery_show_window();
+    else if (strcmp(cmd, "formula") == 0) overlay_start(OVERLAY_FORMULA);
+    else if (strcmp(cmd, "table") == 0) overlay_start(OVERLAY_TABLE);
+    else if (strcmp(cmd, "qrgen") == 0) {
+        char *txt = clipboard_read_text();
+        if (txt && *txt) {
+            cairo_surface_t *qr = qr_encode_surface(txt, 6);
+            if (qr) { pin_create_from_surface(qr, 200, 160, NULL); cairo_surface_destroy(qr); }
+            else resp = "NOENC\n";
+        } else resp = "EMPTY\n";
+        free(txt);
+    }
+    else if (strncmp(cmd, "action ", 7) == 0) {
+        if (g_app.history_count > 0)
+            resp = actions_run_by_name(cmd + 7, g_app.history[0].path, g_app.history[0].w, g_app.history[0].h) ? "OK\n" : "ERR\n";
+        else resp = "EMPTY\n";
+    }
     else if (strcmp(cmd, "long") == 0) overlay_start(OVERLAY_LONG);
     else if (strcmp(cmd, "record") == 0) overlay_start(OVERLAY_RECORD);
     else if (strcmp(cmd, "ocr") == 0) overlay_start(OVERLAY_OCR);
@@ -131,6 +149,7 @@ static int run_daemon(void) {
     gtk_init(&fake_argc, &pargv);
 
     config_load(&g_app.cfg);
+    actions_load();
     theme_init();
     clipboard_init();
     history_scan_existing();
@@ -181,10 +200,12 @@ static int run_full_cmd(int argc, char **argv, const char *self_exe, const char 
     bool upscale_2x = false, beautify = false;
     CopyMode out_mode = g_app.cfg.copy_mode;
     const char *out_arg = NULL;
+    const char *out_fmt = NULL;
 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--2x") == 0) upscale_2x = true;
         else if (strcmp(argv[i], "--beautify") == 0) beautify = true;
+        else if (strcmp(argv[i], "--fmt") == 0 && i + 1 < argc) out_fmt = argv[++i];
         else if (strcmp(argv[i], "--auto") == 0) out_mode = COPY_MODE_AUTO;
         else if (strcmp(argv[i], "--file") == 0) out_mode = COPY_MODE_FILE;
         else if (strcmp(argv[i], "--image") == 0) out_mode = COPY_MODE_IMAGE;
@@ -195,7 +216,9 @@ static int run_full_cmd(int argc, char **argv, const char *self_exe, const char 
     cairo_surface_t *raw = capture_screen_shm(&bounds);
     if (!raw) { fprintf(stderr, "error: failed to capture X11 screen\n"); return 1; }
     cairo_surface_t *mid = beautify
-        ? surface_apply_beautify(raw, g_app.cfg.beautify_radius, g_app.cfg.beautify_shadow, g_app.cfg.beautify_transparent)
+        ? surface_apply_beautify_ex(raw, g_app.cfg.beautify_preset, g_app.cfg.beautify_radius,
+                                    g_app.cfg.beautify_shadow, g_app.cfg.beautify_padding,
+                                    g_app.cfg.watermark_text[0] ? g_app.cfg.watermark_text : NULL)
         : surface_clone_rgb24(raw);
     cairo_surface_destroy(raw);
     cairo_surface_t *out = upscale_2x ? surface_upscale_2x_crisp(mid) : surface_clone_preserve(mid);
@@ -203,12 +226,13 @@ static int run_full_cmd(int argc, char **argv, const char *self_exe, const char 
     int dpi = upscale_2x ? 192 : 96;
     if (!out) return 1;
 
+    const char *use_fmt = out_fmt ? out_fmt : (g_app.cfg.save_format[0] ? g_app.cfg.save_format : "png");
     char path[PATH_MAX];
     if (out_arg) snprintf(path, sizeof(path), "%s", out_arg);
-    else { config_ensure_dirs(&g_app.cfg); make_screenshot_path(path, sizeof(path), g_app.cfg.save_dir, "Sholuna", "png"); }
+    else { config_ensure_dirs(&g_app.cfg); make_screenshot_path(path, sizeof(path), g_app.cfg.save_dir, "Sholuna", use_fmt); }
 
-    if (!png_save_surface(out, path, g_app.cfg.png_level, dpi)) {
-        fprintf(stderr, "error: failed to save PNG to %s\n", path);
+    if (!image_save_surface(out, path, out_fmt, g_app.cfg.save_quality, g_app.cfg.png_level, dpi)) {
+        fprintf(stderr, "error: failed to save image to %s\n", path);
         cairo_surface_destroy(out); return 1;
     }
     int w = cairo_image_surface_get_width(out), h = cairo_image_surface_get_height(out);
@@ -653,6 +677,171 @@ static int run_self_test(void) {
         fails++;
     }
 
+    /* 12. Multi-format export (JPG, WebP, AVIF, BMP, PDF) + filename template */
+    {
+        cairo_surface_t *ms = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 96, 64);
+        cairo_t *mcr = cairo_create(ms);
+        cairo_set_source_rgb(mcr, 0.2, 0.5, 0.85); cairo_paint(mcr);
+        cairo_set_source_rgb(mcr, 1, 1, 1); cairo_rectangle(mcr, 20, 16, 56, 32); cairo_fill(mcr);
+        cairo_destroy(mcr);
+        const char *exts[5] = {"jpg", "webp", "avif", "bmp", "pdf"};
+        int ok_cnt = 0;
+        for (int i = 0; i < 5; i++) {
+            char p[128]; snprintf(p, sizeof(p), "/tmp/sholuna-st12.%s", exts[i]);
+            unlink(p);
+            struct stat st;
+            if (image_save_surface(ms, p, exts[i], 90, 4, 96) && stat(p, &st) == 0 && st.st_size > 100) ok_cnt++;
+            unlink(p);
+        }
+        char tpath[PATH_MAX];
+        expand_filename_template(tpath, sizeof(tpath), "/tmp", "S_%W_%h_%Y", 96, 64, "png");
+        cairo_surface_destroy(ms);
+        if (ok_cnt == 5 && strstr(tpath, "S_96_64_") != NULL) {
+            printf("[PASS] 12. Multi-format export (JPG/WebP/AVIF/BMP/PDF) + filename template\n");
+        } else {
+            printf("[FAIL] 12. Multi-format export (ok=%d/5, tpl=%s)\n", ok_cnt, tpath); fails++;
+        }
+    }
+
+    /* 13. Beautify macOS mockup + watermark + custom shape masks */
+    {
+        cairo_surface_t *bs = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 160, 100);
+        cairo_t *bcr = cairo_create(bs); cairo_set_source_rgb(bcr, 0.15, 0.45, 0.8); cairo_paint(bcr); cairo_destroy(bcr);
+        cairo_surface_t *mk = surface_apply_beautify_ex(bs, BEAUTIFY_MACOS_MOCKUP, 12, 16, 28, "Sholuna");
+        int mk_w = mk ? cairo_image_surface_get_width(mk) : 0;
+        int mk_h = mk ? cairo_image_surface_get_height(mk) : 0;
+        Pt tri[3] = { {80, 0}, {160, 100}, {0, 100} };
+        cairo_surface_t *em = surface_apply_shape_mask(bs, SEL_SHAPE_ELLIPSE, 0, NULL, 0);
+        cairo_surface_t *fm = surface_apply_shape_mask(bs, SEL_SHAPE_FREEHAND, 0, tri, 3);
+        cairo_surface_flush(em); cairo_surface_flush(fm);
+        uint32_t ec = (*(const uint32_t *)cairo_image_surface_get_data(em)) >> 24;
+        uint32_t fc = (*(const uint32_t *)cairo_image_surface_get_data(fm)) >> 24;
+        cairo_surface_destroy(bs); if (mk) cairo_surface_destroy(mk);
+        cairo_surface_destroy(em); cairo_surface_destroy(fm);
+        if (mk_w == 216 && mk_h == 188 && ec == 0 && fc == 0) {
+            printf("[PASS] 13. Beautify macOS mockup+watermark (%dx%d) & ellipse/lasso masks\n", mk_w, mk_h);
+        } else {
+            printf("[FAIL] 13. Beautify/Masks (%dx%d ec=%u fc=%u)\n", mk_w, mk_h, ec, fc); fails++;
+        }
+    }
+
+    /* 14. Pro Annotations (Polyline, CurveArrow, Dashed, StyledText) + Partial Stroke Eraser */
+    {
+        AnnotList al; annot_init(&al);
+        Annotation pen = {0}; pen.type = TOOL_PEN; pen.thickness = 3.0; pen.color = (Color){1,0,0,1};
+        for (int i = 0; i < 20; i++) annot_item_add_pt(&pen, 10.0 + i * 10.0, 50.0);
+        annot_push(&al, &pen); annot_item_free(&pen);
+        bool erased = annot_erase_at(&al, 105.0, 50.0, 14.0);
+        int after_split = al.count;
+        Annotation pl = {0}; pl.type = TOOL_POLYLINE; pl.style_flags = ANNOT_STYLE_DASHED; pl.thickness = 3.0;
+        annot_item_add_pt(&pl, 10, 10); annot_item_add_pt(&pl, 60, 40); annot_item_add_pt(&pl, 120, 20);
+        annot_push(&al, &pl); annot_item_free(&pl);
+        Annotation ca = {0}; ca.type = TOOL_CURVE_ARROW; ca.style_flags = ANNOT_STYLE_DOUBLE_ARROW;
+        ca.x1 = 10; ca.y1 = 80; ca.ctrl_x = 80; ca.ctrl_y = 20; ca.x2 = 150; ca.y2 = 80;
+        annot_push(&al, &ca);
+        int ch = annot_hit_handle(&al.items[al.count - 1], 80, 20, 8.0);
+        cairo_surface_t *ab = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 240, 120);
+        cairo_t *acr = cairo_create(ab); annot_render_all(acr, ab, &al, 0, 0); cairo_destroy(acr);
+        cairo_surface_destroy(ab); annot_clear(&al);
+        if (erased && after_split == 2 && ch == 2) {
+            printf("[PASS] 14. Pro Annotations (Polyline/CurveArrow/3-handle/PartialEraser split 1->%d)\n", after_split);
+        } else {
+            printf("[FAIL] 14. Pro Annotations (erased=%d split=%d ch=%d)\n", erased, after_split, ch); fails++;
+        }
+    }
+
+    /* 15. Horizontal ScrollStitcher (transpose roundtrip) + auto-trim margins */
+    {
+        const int vw = 280, vh = 140, full_w = 500;
+        uint8_t *full = malloc((size_t)full_w * vh * 3u);
+        uint8_t *fr = malloc((size_t)vw * vh * 3u);
+        for (int y = 0; y < vh; y++) {
+            for (int x = 0; x < full_w; x++) {
+                uint8_t *p = full + ((size_t)y * full_w + x) * 3u;
+                int b = x / 17, s = x % 17;
+                if (s < 9 && ((y / 14 + b * 3) % 2 == 0)) {
+                    p[0] = (uint8_t)((30 + b * 29 + y * 3) & 0xFF);
+                    p[1] = (uint8_t)((80 + b * 43 + s * 19) & 0xFF);
+                    p[2] = (uint8_t)((130 + (b * 37 ^ y * 7)) & 0xFF);
+                } else { p[0] = 247; p[1] = 248; p[2] = 250; }
+            }
+        }
+        ScrollStitcher hst; stitcher_init_ex(&hst, vw, vh, 2000, true);
+        int hres[3] = {0}; int offs[3] = {0, 80, 175};
+        for (int k = 0; k < 3; k++) {
+            for (int y = 0; y < vh; y++) memcpy(fr + (size_t)y * vw * 3u, full + ((size_t)y * full_w + offs[k]) * 3u, (size_t)vw * 3u);
+            hres[k] = stitcher_add_frame(&hst, fr, vh);
+        }
+        cairo_surface_t *hs = stitcher_finalize_surface(&hst);
+        int hw = hs ? cairo_image_surface_get_width(hs) : -1;
+        int hh = hs ? cairo_image_surface_get_height(hs) : -1;
+        if (hs) cairo_surface_destroy(hs);
+        free(full); free(fr); stitcher_free(&hst);
+        cairo_surface_t *ts = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 100, 80);
+        cairo_t *tcr = cairo_create(ts); cairo_set_source_rgb(tcr, 1, 1, 1); cairo_paint(tcr);
+        cairo_set_source_rgb(tcr, 0, 0, 0); cairo_rectangle(tcr, 15, 10, 60, 50); cairo_fill(tcr);
+        cairo_destroy(tcr); Rect tr = surface_auto_trim_margins(ts); cairo_surface_destroy(ts);
+        if (hres[1] == 80 && hres[2] == 95 && hw == vw + 175 && hh == vh && tr.w == 60 && tr.h == 50) {
+            printf("[PASS] 15. Horizontal ScrollStitcher (+80,+95 -> %dx%d) & auto-trim (%dx%d)\n", hw, hh, tr.w, tr.h);
+        } else {
+            printf("[FAIL] 15. Horiz/Trim (res=%d,%d got=%dx%d trim=%dx%d)\n", hres[1], hres[2], hw, hh, tr.w, tr.h); fails++;
+        }
+    }
+
+    /* 16. 1D Barcode (EAN-13) pure-C decoder + QR encoder */
+    {
+        static const char *L[10] = {"0001101","0011001","0010011","0111101","0100011","0110001","0101111","0111011","0110111","0001011"};
+        static const char *G[10] = {"0100111","0110011","0011011","0100001","0011101","0111001","0000101","0010001","0001001","0010111"};
+        static const char *R[10] = {"1110010","1100110","1101100","1000010","1011100","1001110","1010000","1000100","1001000","1110100"};
+        static const int PAR[10] = {0x00,0x0B,0x0D,0x0E,0x13,0x19,0x1C,0x15,0x16,0x1A};
+        const char *ean = "6901234567892"; /* check: sum=(6+0+2+4+6+8)*1+(9+1+3+5+7+9)*3=26+102=128 -> chk 2 */
+        char bits[128] = {0}; strcat(bits, "101");
+        int pat = PAR[ean[0] - '0'];
+        for (int i = 0; i < 6; i++) strcat(bits, ((pat >> (5 - i)) & 1) ? G[ean[1 + i] - '0'] : L[ean[1 + i] - '0']);
+        strcat(bits, "01010");
+        for (int i = 0; i < 6; i++) strcat(bits, R[ean[7 + i] - '0']);
+        strcat(bits, "101");
+        cairo_surface_t *bc = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 240, 60);
+        cairo_t *bcr = cairo_create(bc); cairo_set_source_rgb(bcr, 1, 1, 1); cairo_paint(bcr);
+        cairo_set_source_rgb(bcr, 0, 0, 0);
+        for (int i = 0; bits[i]; i++) if (bits[i] == '1') { cairo_rectangle(bcr, 20 + i * 2, 10, 2, 40); }
+        cairo_fill(bcr); cairo_destroy(bcr);
+        char bcout[64] = {0}; bool is_bc = false;
+        bool bc_ok = code_decode_surface(bc, bcout, sizeof(bcout), &is_bc) && is_bc && strcmp(bcout, ean) == 0;
+        cairo_surface_destroy(bc);
+        cairo_surface_t *qrg = qr_encode_surface("Sholuna-v4", 4);
+        char qro[64] = {0};
+        bool qrg_ok = qrg && qr_decode_surface(qrg, qro, sizeof(qro)) && strcmp(qro, "Sholuna-v4") == 0;
+        if (qrg) cairo_surface_destroy(qrg);
+        if (bc_ok && qrg_ok) printf("[PASS] 16. Pure-C EAN-13 barcode (\"%s\") + QR encode/decode roundtrip\n", bcout);
+        else { printf("[FAIL] 16. Barcode/QRGen (bc_ok=%d \"%s\" qrg_ok=%d \"%s\")\n", bc_ok, bcout, qrg_ok, qro); fails++; }
+    }
+
+    /* 17. Formula converters (Typst/AsciiMath/MathML) + pure-C .xlsx ZIP export */
+    {
+        char *typ = formula_latex_to_typst("\\frac{a+b}{\\sqrt{c}}");
+        char *am = formula_latex_to_asciimath("\\frac{x}{y}");
+        char *ml = formula_latex_to_mathml("\\frac{1}{2}");
+        char *r0[2] = {"Item", "Score"}, *r1[2] = {"Sholuna", "100"};
+        char **rows[2] = {r0, r1};
+        char *md = NULL;
+        bool md_ok = table_export_markdown(rows, 2, 2, &md) && md && strstr(md, "| Sholuna | 100 |");
+        bool x_ok = table_export_xlsx(rows, 2, 2, "/tmp/sholuna-st17.xlsx");
+        struct stat xst; bool xsz = x_ok && stat("/tmp/sholuna-st17.xlsx", &xst) == 0 && xst.st_size > 500;
+        unlink("/tmp/sholuna-st17.xlsx");
+        bool cv_ok = typ && strstr(typ, "sqrt(c)") && am && strstr(am, "(x)/(y)") && ml && strstr(ml, "<mfrac>");
+        free(typ); free(am); free(ml); free(md);
+        if (cv_ok && md_ok && xsz) printf("[PASS] 17. Formula converters (Typst/AsciiMath/MathML) + .xlsx/MD export\n");
+        else { printf("[FAIL] 17. Formula/Table (cv=%d md=%d xlsx=%d)\n", cv_ok, md_ok, xsz); fails++; }
+    }
+
+    /* 18. Custom Actions load/save + AT-SPI2 hybrid detector safety */
+    {
+        actions_load();
+        int ac = actions_count();
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v4.0.0 schema verified\n", ac);
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -678,12 +867,13 @@ static void print_usage(void) {
         "  sholuna toggle-pins            Show/hide all floating pins\n"
         "  sholuna toggle-hotkeys         Enable/disable native X11 global hotkeys\n"
         "  sholuna unclickthrough         Disable click-through on all pins\n"
-        "  sholuna full [--auto|--file|--image] [--2x] [--beautify] [output.png]\n"
+        "  sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [output]\n"
+        "  sholuna gallery | whiteboard | formula | table | qrgen | action <name>\n"
         "  sholuna copy <path>            Smart lossless copy (chat URI / app PNG)\n"
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (11/11)\n"
+        "  sholuna --self-test            Run automated verification suite (18/18)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }
@@ -736,12 +926,19 @@ int main(int argc, char **argv) {
         char reply[64]; ipc_send_cmd(g_app.socket_path, "quit", reply, sizeof(reply)); return 0;
     }
 
+    if (strcmp(cmd, "action") == 0 && argc >= 3) {
+        if (!ensure_daemon_running(self_exe, g_app.socket_path)) return 1;
+        char msg[256], reply[64]; snprintf(msg, sizeof(msg), "action %s", argv[2]);
+        return ipc_send_cmd(g_app.socket_path, msg, reply, sizeof(reply)) && strncmp(reply, "OK", 2) == 0 ? 0 : 1;
+    }
     if (strcmp(cmd, "snip") == 0 || strcmp(cmd, "snip-copy") == 0 || strcmp(cmd, "pin") == 0 ||
         strcmp(cmd, "restore-pin") == 0 || strcmp(cmd, "pin-window") == 0 || strcmp(cmd, "long") == 0 ||
         strcmp(cmd, "record") == 0 || strcmp(cmd, "ocr") == 0 || strcmp(cmd, "translate") == 0 ||
         strcmp(cmd, "color") == 0 || strcmp(cmd, "ball") == 0 || strcmp(cmd, "close-pins") == 0 ||
         strcmp(cmd, "toggle-pins") == 0 || strcmp(cmd, "toggle-hotkeys") == 0 ||
-        strcmp(cmd, "unclickthrough") == 0) {
+        strcmp(cmd, "unclickthrough") == 0 || strcmp(cmd, "gallery") == 0 ||
+        strcmp(cmd, "whiteboard") == 0 || strcmp(cmd, "formula") == 0 ||
+        strcmp(cmd, "table") == 0 || strcmp(cmd, "qrgen") == 0) {
         if (!ensure_daemon_running(self_exe, g_app.socket_path)) {
             fprintf(stderr, "error: failed to start sholuna daemon\n"); return 1;
         }

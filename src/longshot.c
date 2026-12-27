@@ -16,14 +16,31 @@ static void rgb_to_gray(const uint8_t *rgb, uint8_t *gray, int w, int h) {
     }
 }
 
-bool stitcher_init(ScrollStitcher *st, int w, int max_h) {
+static void transpose_rgb24(const uint8_t *src, int w, int h, uint8_t *dst) {
+    for (int y = 0; y < h; y++) {
+        const uint8_t *sr = src + (size_t)y * (size_t)w * 3u;
+        for (int x = 0; x < w; x++) {
+            uint8_t *dp = dst + ((size_t)x * (size_t)h + (size_t)y) * 3u;
+            dp[0] = sr[x * 3]; dp[1] = sr[x * 3 + 1]; dp[2] = sr[x * 3 + 2];
+        }
+    }
+}
+
+bool stitcher_init_ex(ScrollStitcher *st, int w, int h, int max_extent, bool horizontal) {
     memset(st, 0, sizeof(*st));
-    if (w <= 0 || max_h <= 0) return false;
-    st->w = w;
-    st->max_h = max_h;
-    st->cap_h = max_h < 4096 ? max_h : 4096;
-    st->rgb = malloc((size_t)w * (size_t)st->cap_h * 3u);
+    if (w <= 0 || h <= 0 || max_extent <= 0) return false;
+    st->orig_w = w;
+    st->orig_h = h;
+    st->horizontal = horizontal;
+    st->w = horizontal ? h : w;
+    st->max_h = max_extent;
+    st->cap_h = max_extent < 4096 ? max_extent : 4096;
+    st->rgb = malloc((size_t)st->w * (size_t)st->cap_h * 3u);
     return st->rgb != NULL;
+}
+
+bool stitcher_init(ScrollStitcher *st, int w, int max_h) {
+    return stitcher_init_ex(st, w, 1, max_h, false);
 }
 
 void stitcher_free(ScrollStitcher *st) {
@@ -485,41 +502,56 @@ static void fill_masked_strips(ScrollStitcher *st, int copy_x0, int need_h) {
 
 int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h) {
     if (!st || !st->rgb || !rgb24 || h < 20) return -1;
+    uint8_t *trans = NULL;
+    const uint8_t *use_rgb = rgb24;
+    int use_h = h;
+    if (st->horizontal) {
+        if (st->orig_w <= 0 || st->orig_h <= 0) return -1;
+        trans = malloc((size_t)st->orig_w * (size_t)st->orig_h * 3u);
+        if (!trans) return -1;
+        transpose_rgb24(rgb24, st->orig_w, st->orig_h, trans);
+        use_rgb = trans;
+        use_h = st->orig_w;
+    }
     size_t rowbytes = (size_t)st->w * 3u;
-    size_t frame_bytes = rowbytes * (size_t)h;
-    size_t gray_bytes = (size_t)st->w * (size_t)h;
+    size_t frame_bytes = rowbytes * (size_t)use_h;
+    size_t gray_bytes = (size_t)st->w * (size_t)use_h;
 
     if (st->frame_count == 0) {
-        if (!stitcher_ensure_cap(st, h)) return -1;
-        memcpy(st->rgb, rgb24, frame_bytes);
-        st->frame_h = h;
-        st->h = h;
+        if (!stitcher_ensure_cap(st, use_h)) { free(trans); return -1; }
+        memcpy(st->rgb, use_rgb, frame_bytes);
+        st->frame_h = use_h;
+        st->h = use_h;
         st->cur_y = 0;
         st->top_cut = 0;
-        st->bot_cut = h;
+        st->bot_cut = use_h;
         st->bot_static = 0;
         st->dyn_x0 = 0;
         st->dyn_x1 = st->w;
         st->anchor_rgb = malloc(frame_bytes);
         st->anchor_gray = malloc(gray_bytes);
-        if (!st->anchor_rgb || !st->anchor_gray) return -1;
-        memcpy(st->anchor_rgb, rgb24, frame_bytes);
-        rgb_to_gray(rgb24, st->anchor_gray, st->w, h);
+        if (!st->anchor_rgb || !st->anchor_gray) { free(trans); return -1; }
+        memcpy(st->anchor_rgb, use_rgb, frame_bytes);
+        rgb_to_gray(use_rgb, st->anchor_gray, st->w, use_h);
         st->frame_count = 1;
         st->fail_streak = 0;
         st->last_match_err = 0.0;
-        return h;
+        free(trans);
+        return use_h;
     }
+    /* Map locals to transposed working frame */
+    rgb24 = use_rgb;
+    h = use_h;
 
-    if (h != st->frame_h || !st->anchor_rgb || !st->anchor_gray) return -1;
+    if (h != st->frame_h || !st->anchor_rgb || !st->anchor_gray) { free(trans); return -1; }
 
     uint8_t *cur_gray = malloc(gray_bytes);
-    if (!cur_gray) return -1;
+    if (!cur_gray) { free(trans); return -1; }
     rgb_to_gray(rgb24, cur_gray, st->w, h);
 
     int rx0 = 0, ry0 = 0, rx1 = st->w, ry1 = h;
     if (!detect_diff_roi(st->anchor_gray, cur_gray, st->w, h, &rx0, &ry0, &rx1, &ry1)) {
-        free(cur_gray);
+        free(cur_gray); free(trans);
         return 0; /* Unchanged (or only blinking caret / scrollbar) */
     }
 
@@ -545,8 +577,18 @@ int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h) {
     if (!ok || dy == 0) {
         /* CRITICAL: Never overwrite anchor_rgb/anchor_gray on failed match! */
         st->fail_streak++;
-        free(cur_gray);
+        free(cur_gray); free(trans);
         return -1;
+    }
+
+    /* Mid-scroll sticky navbar guard: tighten top_cut if top band freezes across 2 consecutive matched frames */
+    if (st->static_locked && ry0 > st->top_cut && ry0 <= 96 && dy > 8) {
+        if (++st->top_static_streak >= 2) {
+            cand_top = ry0;
+            st->top_static_streak = 0;
+        }
+    } else {
+        st->top_static_streak = 0;
     }
 
     /* Commit ROI bounds safely now that match is verified */
@@ -581,7 +623,7 @@ int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h) {
         int need_h = canvas_y + copy_rows;
         if (!stitcher_ensure_cap(st, need_h)) {
             st->fail_streak++;
-            free(cur_gray);
+            free(cur_gray); free(trans);
             return -1;
         }
         int copy_x0 = (st->dyn_x0 >= 8) ? st->dyn_x0 : 0;
@@ -609,7 +651,7 @@ int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h) {
         st->cur_y += dy;
         memcpy(st->anchor_rgb, rgb24, frame_bytes);
         memcpy(st->anchor_gray, cur_gray, gray_bytes);
-        free(cur_gray);
+        free(cur_gray); free(trans);
         st->fail_streak = 0;
         st->frame_count++;
         return dy;
@@ -634,12 +676,12 @@ int stitcher_add_frame(ScrollStitcher *st, const uint8_t *rgb24, int h) {
         }
         memcpy(st->anchor_rgb, rgb24, frame_bytes);
         memcpy(st->anchor_gray, cur_gray, gray_bytes);
-        free(cur_gray);
+        free(cur_gray); free(trans);
         st->fail_streak = 0;
         return -2;
     }
 
-    free(cur_gray);
+    free(cur_gray); free(trans);
     return -1;
 }
 
@@ -647,6 +689,26 @@ cairo_surface_t *stitcher_finalize_surface(const ScrollStitcher *st) {
     if (!st || !st->rgb || st->w <= 0 || st->h <= 0) return NULL;
     int add_bot = (st->static_locked && st->bot_static > 0 && st->bot_static_rgb) ? st->bot_static : 0;
     int total_h = st->h + add_bot;
+    if (st->horizontal) {
+        /* Transpose stitched vertical canvas back to horizontal (total_h x st->w) */
+        cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, total_h, st->w);
+        if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(surf); return NULL; }
+        cairo_surface_flush(surf);
+        uint8_t *dst_base = cairo_image_surface_get_data(surf);
+        int dst_stride = cairo_image_surface_get_stride(surf);
+        for (int y = 0; y < total_h; y++) {
+            const uint8_t *src = (y < st->h)
+                ? (st->rgb + (size_t)y * (size_t)st->w * 3u)
+                : (st->bot_static_rgb + (size_t)(y - st->h) * (size_t)st->w * 3u);
+            for (int x = 0; x < st->w; x++) {
+                uint32_t *dp = (uint32_t *)(dst_base + (size_t)x * (size_t)dst_stride + (size_t)y * 4u);
+                *dp = 0xFF000000U | ((uint32_t)src[x * 3] << 16) |
+                      ((uint32_t)src[x * 3 + 1] << 8) | src[x * 3 + 2];
+            }
+        }
+        cairo_surface_mark_dirty(surf);
+        return surf;
+    }
     cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, st->w, total_h);
     if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(surf); return NULL; }
     cairo_surface_flush(surf);
@@ -664,6 +726,67 @@ cairo_surface_t *stitcher_finalize_surface(const ScrollStitcher *st) {
     }
     cairo_surface_mark_dirty(surf);
     return surf;
+}
+
+Rect surface_auto_trim_margins(cairo_surface_t *surf) {
+    Rect full = {0, 0, 0, 0};
+    if (!surf) return full;
+    cairo_surface_flush(surf);
+    int w = cairo_image_surface_get_width(surf), h = cairo_image_surface_get_height(surf);
+    full = (Rect){0, 0, w, h};
+    if (w < 8 || h < 8) return full;
+    const uint8_t *d = cairo_image_surface_get_data(surf);
+    int stride = cairo_image_surface_get_stride(surf);
+    uint32_t bg = *(const uint32_t *)d;
+    int br = (bg >> 16) & 0xFF, bgc = (bg >> 8) & 0xFF, bb = bg & 0xFF;
+
+    int top = 0, bot = h - 1, left = 0, right = w - 1;
+    while (top < bot) {
+        const uint32_t *r = (const uint32_t *)(d + (size_t)top * stride);
+        bool same = true;
+        for (int x = 0; x < w; x += 2) {
+            if (abs((int)((r[x] >> 16) & 0xFF) - br) > 4 ||
+                abs((int)((r[x] >> 8) & 0xFF) - bgc) > 4 ||
+                abs((int)(r[x] & 0xFF) - bb) > 4) { same = false; break; }
+        }
+        if (!same) break;
+        top++;
+    }
+    while (bot > top) {
+        const uint32_t *r = (const uint32_t *)(d + (size_t)bot * stride);
+        bool same = true;
+        for (int x = 0; x < w; x += 2) {
+            if (abs((int)((r[x] >> 16) & 0xFF) - br) > 4 ||
+                abs((int)((r[x] >> 8) & 0xFF) - bgc) > 4 ||
+                abs((int)(r[x] & 0xFF) - bb) > 4) { same = false; break; }
+        }
+        if (!same) break;
+        bot--;
+    }
+    while (left < right) {
+        bool same = true;
+        for (int y = top; y <= bot; y += 2) {
+            uint32_t px = *(const uint32_t *)(d + (size_t)y * stride + (size_t)left * 4);
+            if (abs((int)((px >> 16) & 0xFF) - br) > 4 ||
+                abs((int)((px >> 8) & 0xFF) - bgc) > 4 ||
+                abs((int)(px & 0xFF) - bb) > 4) { same = false; break; }
+        }
+        if (!same) break;
+        left++;
+    }
+    while (right > left) {
+        bool same = true;
+        for (int y = top; y <= bot; y += 2) {
+            uint32_t px = *(const uint32_t *)(d + (size_t)y * stride + (size_t)right * 4);
+            if (abs((int)((px >> 16) & 0xFF) - br) > 4 ||
+                abs((int)((px >> 8) & 0xFF) - bgc) > 4 ||
+                abs((int)(px & 0xFF) - bb) > 4) { same = false; break; }
+        }
+        if (!same) break;
+        right--;
+    }
+    if (right - left < 8 || bot - top < 8) return full;
+    return (Rect){ left, top, right - left + 1, bot - top + 1 };
 }
 
 /* ---- Interactive Long Screenshot UI + Non-Overlapping Side Preview ---- */
@@ -733,11 +856,14 @@ static void surface_to_rgb24(cairo_surface_t *surf, uint8_t *out_rgb) {
 
 static void ls_update_label(bool warn_fail) {
     char buf[160];
-    int total_h = g_ls.st.h + (g_ls.st.static_locked ? g_ls.st.bot_static : 0);
+    int total_e = g_ls.st.h + (g_ls.st.static_locked ? g_ls.st.bot_static : 0);
+    int dw = g_ls.st.horizontal ? total_e : g_ls.st.w;
+    int dh = g_ls.st.horizontal ? g_ls.st.w : total_e;
     if (warn_fail) {
-        snprintf(buf, sizeof(buf), "⚠ 滚动过快，请微幅回滚 · %d×%d", g_ls.st.w, total_h);
+        snprintf(buf, sizeof(buf), "⚠ 滚动过快，请微幅回滚 · %d×%d", dw, dh);
     } else {
-        snprintf(buf, sizeof(buf), "%d × %d px · %d 帧", g_ls.st.w, total_h, g_ls.st.frame_count);
+        snprintf(buf, sizeof(buf), "%s %d × %d px · %d 帧",
+                 g_ls.st.horizontal ? "[横]" : "[纵]", dw, dh, g_ls.st.frame_count);
     }
     gtk_label_set_text(GTK_LABEL(g_ls.lbl_info), buf);
     ls_fit_preview();
@@ -825,23 +951,155 @@ static gboolean ls_auto_scroll_cb(gpointer d) {
     if (!g_ls.auto_scrolling) return G_SOURCE_REMOVE;
     Display *dpy = capture_xdisplay();
     if (dpy) {
-        int tx = (g_ls.rect.w > 120) ? (g_ls.rect.x + g_ls.rect.w - 36) : (g_ls.rect.x + g_ls.rect.w / 2);
+        int tx = (g_ls.rect.w > 120 && !g_ls.st.horizontal) ? (g_ls.rect.x + g_ls.rect.w - 36) : (g_ls.rect.x + g_ls.rect.w / 2);
         int ty = g_ls.rect.y + g_ls.rect.h / 2;
         int steps = g_app.cfg.scroll_steps;
         if (steps < 1) steps = 2;
         if (steps > 3) steps = 3;
+        int btn = g_ls.st.horizontal ? 7 : 5;
         XWarpPointer(dpy, None, DefaultRootWindow(dpy), 0, 0, 0, 0, tx, ty);
         for (int i = 0; i < steps; i++) {
-            XTestFakeButtonEvent(dpy, 5, True, CurrentTime);
-            XTestFakeButtonEvent(dpy, 5, False, CurrentTime);
+            XTestFakeButtonEvent(dpy, btn, True, CurrentTime);
+            XTestFakeButtonEvent(dpy, btn, False, CurrentTime);
         }
         XFlush(dpy);
     }
     return G_SOURCE_CONTINUE;
 }
 
+typedef struct {
+    GtkWidget *win;
+    GtkWidget *s_top, *s_bot, *s_left, *s_right, *s_split;
+    cairo_surface_t *src;
+    int px, py;
+} LsCropCtx;
+
+static cairo_surface_t *lsc_get_cropped(LsCropCtx *ctx) {
+    int w = cairo_image_surface_get_width(ctx->src), h = cairo_image_surface_get_height(ctx->src);
+    int l = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ctx->s_left));
+    int t = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ctx->s_top));
+    int r = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ctx->s_right));
+    int b = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ctx->s_bot));
+    int cw = w - l - r, ch = h - t - b;
+    if (cw < 4) cw = 4;
+    if (ch < 4) ch = 4;
+    return surface_crop(ctx->src, (Rect){l, t, cw, ch});
+}
+
+static void lsc_auto_cb(GtkButton *b, gpointer d) {
+    (void)b; LsCropCtx *ctx = d;
+    int w = cairo_image_surface_get_width(ctx->src), h = cairo_image_surface_get_height(ctx->src);
+    Rect tr = surface_auto_trim_margins(ctx->src);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->s_left), tr.x);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->s_top), tr.y);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->s_right), w - (tr.x + tr.w));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->s_bot), h - (tr.y + tr.h));
+}
+
+static void lsc_copy_cb(GtkButton *b, gpointer d) {
+    (void)b; LsCropCtx *ctx = d;
+    cairo_surface_t *c = lsc_get_cropped(ctx);
+    if (c) { clipboard_export_surface(c, g_app.cfg.copy_mode, g_app.cfg.upscale_2x, NULL, 0); cairo_surface_destroy(c); }
+    gtk_widget_destroy(ctx->win);
+}
+
+static void lsc_split_cb(GtkButton *b, gpointer d) {
+    bool as_pdf = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "pdf")) != 0;
+    LsCropCtx *ctx = d;
+    cairo_surface_t *c = lsc_get_cropped(ctx);
+    if (!c) return;
+    int w = cairo_image_surface_get_width(c), h = cairo_image_surface_get_height(c);
+    int ph = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ctx->s_split));
+    if (ph < 100) ph = 1000;
+    int np = (h + ph - 1) / ph;
+    if (np > 64) np = 64;
+    cairo_surface_t *pages[64];
+    for (int i = 0; i < np; i++) {
+        int y = i * ph, ch = (y + ph > h) ? (h - y) : ph;
+        pages[i] = surface_crop(c, (Rect){0, y, w, ch});
+    }
+    config_ensure_dirs(&g_app.cfg);
+    if (as_pdf) {
+        char path[PATH_MAX];
+        make_screenshot_path(path, sizeof(path), g_app.cfg.save_dir, "Sholuna_long", "pdf");
+        if (image_save_multipage_pdf(pages, np, path, 96)) {
+            history_add(path, w, h, 0);
+            sholuna_notify("Sholuna 长截图 PDF", path);
+        }
+    } else {
+        char base[PATH_MAX];
+        for (int i = 0; i < np; i++) {
+            char pfx[32]; snprintf(pfx, sizeof(pfx), "Sholuna_p%d", i + 1);
+            make_screenshot_path(base, sizeof(base), g_app.cfg.save_dir, pfx, "png");
+            if (pages[i]) png_save_surface(pages[i], base, g_app.cfg.png_level, 96);
+        }
+        sholuna_notify("Sholuna 分段导出完成", g_app.cfg.save_dir);
+    }
+    for (int i = 0; i < np; i++) if (pages[i]) cairo_surface_destroy(pages[i]);
+    cairo_surface_destroy(c);
+    gtk_widget_destroy(ctx->win);
+}
+
+static void lsc_destroy_cb(GtkWidget *w, gpointer d) {
+    (void)w; LsCropCtx *ctx = d;
+    if (ctx->src) cairo_surface_destroy(ctx->src);
+    free(ctx);
+}
+
+static void open_longshot_crop_window(cairo_surface_t *surf, int x, int y) {
+    LsCropCtx *ctx = calloc(1, sizeof(LsCropCtx));
+    ctx->src = surf; ctx->px = x; ctx->py = y;
+    int w = cairo_image_surface_get_width(surf), h = cairo_image_surface_get_height(surf);
+    GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(win), "Sholuna 长截图裁剪与分段");
+    gtk_window_set_default_size(GTK_WINDOW(win), 460, 260);
+    gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER);
+    gtk_style_context_add_class(gtk_widget_get_style_context(win), "sholuna-dark");
+    ctx->win = win;
+
+    GtkWidget *vb = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(vb), 12);
+    char info[96]; snprintf(info, sizeof(info), "原图尺寸: %d × %d px（设置四边裁剪与分段页高）", w, h);
+    gtk_box_pack_start(GTK_BOX(vb), gtk_label_new(info), FALSE, FALSE, 0);
+
+    GtkWidget *g = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(g), 8); gtk_grid_set_row_spacing(GTK_GRID(g), 6);
+    ctx->s_top = gtk_spin_button_new_with_range(0, h / 2, 1);
+    ctx->s_bot = gtk_spin_button_new_with_range(0, h / 2, 1);
+    ctx->s_left = gtk_spin_button_new_with_range(0, w / 2, 1);
+    ctx->s_right = gtk_spin_button_new_with_range(0, w / 2, 1);
+    ctx->s_split = gtk_spin_button_new_with_range(200, 8000, 100);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(ctx->s_split), 1600);
+    gtk_grid_attach(GTK_GRID(g), gtk_label_new("上:"), 0, 0, 1, 1); gtk_grid_attach(GTK_GRID(g), ctx->s_top, 1, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(g), gtk_label_new("下:"), 2, 0, 1, 1); gtk_grid_attach(GTK_GRID(g), ctx->s_bot, 3, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(g), gtk_label_new("左:"), 0, 1, 1, 1); gtk_grid_attach(GTK_GRID(g), ctx->s_left, 1, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(g), gtk_label_new("右:"), 2, 1, 1, 1); gtk_grid_attach(GTK_GRID(g), ctx->s_right, 3, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(g), gtk_label_new("分页高度(px):"), 0, 2, 2, 1); gtk_grid_attach(GTK_GRID(g), ctx->s_split, 2, 2, 2, 1);
+    gtk_box_pack_start(GTK_BOX(vb), g, FALSE, FALSE, 4);
+
+    GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *ba = gtk_button_new_with_label("自动裁边");
+    GtkWidget *bs = gtk_button_new_with_label("分段存PNG");
+    GtkWidget *bp = gtk_button_new_with_label("导出多页PDF");
+    GtkWidget *bc = gtk_button_new_with_label("裁剪并复制");
+    gtk_style_context_add_class(gtk_widget_get_style_context(bc), "sholuna-accent");
+    g_signal_connect(ba, "clicked", G_CALLBACK(lsc_auto_cb), ctx);
+    g_signal_connect(bs, "clicked", G_CALLBACK(lsc_split_cb), ctx);
+    g_object_set_data(G_OBJECT(bp), "pdf", GINT_TO_POINTER(1));
+    g_signal_connect(bp, "clicked", G_CALLBACK(lsc_split_cb), ctx);
+    g_signal_connect(bc, "clicked", G_CALLBACK(lsc_copy_cb), ctx);
+    g_signal_connect(win, "destroy", G_CALLBACK(lsc_destroy_cb), ctx);
+    gtk_box_pack_start(GTK_BOX(hb), ba, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bs, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hb), bp, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(hb), bc, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vb), hb, FALSE, FALSE, 4);
+    gtk_container_add(GTK_CONTAINER(win), vb);
+    gtk_widget_show_all(win);
+}
+
 static void ls_toggle_auto_cb(GtkButton *b, gpointer d) {
-    (void)d;
+    (void)b; (void)d;
     g_ls.auto_scrolling = !g_ls.auto_scrolling;
     g_ls.same_streak = 0;
     if (g_ls.auto_scrolling) {
@@ -856,16 +1114,25 @@ static void ls_toggle_auto_cb(GtkButton *b, gpointer d) {
     }
 }
 
+static void ls_toggle_dir_cb(GtkButton *b, gpointer d) {
+    (void)d;
+    bool horiz = !g_ls.st.horizontal;
+    stitcher_free(&g_ls.st);
+    stitcher_init_ex(&g_ls.st, g_ls.rect.w, g_ls.rect.h, 32000, horiz);
+    gtk_button_set_label(b, horiz ? "横向" : "纵向");
+    ls_capture_step();
+}
+
 static void ls_finish_cb(GtkButton *b, gpointer d) {
     (void)b;
-    bool to_pin = GPOINTER_TO_INT(d) != 0;
+    int act = GPOINTER_TO_INT(d);
     cairo_surface_t *out = stitcher_finalize_surface(&g_ls.st);
     Rect r = g_ls.rect;
     ls_cleanup();
     if (!out) return;
-    if (to_pin) pin_create_from_surface(out, r.x, r.y, NULL);
-    else clipboard_export_surface(out, g_app.cfg.copy_mode, g_app.cfg.upscale_2x, NULL, 0);
-    cairo_surface_destroy(out);
+    if (act == 1) { pin_create_from_surface(out, r.x, r.y, NULL); cairo_surface_destroy(out); }
+    else if (act == 2) open_longshot_crop_window(out, r.x, r.y);
+    else { clipboard_export_surface(out, g_app.cfg.copy_mode, g_app.cfg.upscale_2x, NULL, 0); cairo_surface_destroy(out); }
 }
 
 static void ls_cancel_cb(GtkButton *b, gpointer d) { (void)b; (void)d; ls_cleanup(); }
@@ -900,7 +1167,7 @@ void longshot_start(Rect r) {
     if (g_app.longshot_active || g_app.recorder_active) return;
     memset(&g_ls, 0, sizeof(g_ls));
     g_ls.rect = r;
-    if (!stitcher_init(&g_ls.st, r.w, 32000)) return;
+    if (!stitcher_init_ex(&g_ls.st, r.w, r.h, 32000, false)) return;
     g_ls.scratch_rgb = malloc((size_t)r.w * (size_t)r.h * 3u);
     if (!g_ls.scratch_rgb) { stitcher_free(&g_ls.st); return; }
     g_app.longshot_active = true;
@@ -970,19 +1237,25 @@ void longshot_start(Rect r) {
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     g_ls.lbl_info = gtk_label_new("等待滚动...");
+    GtkWidget *btn_dir = gtk_button_new_with_label("纵向");
     g_ls.btn_auto = gtk_button_new_with_label("自动滚动");
+    GtkWidget *btn_crop = gtk_button_new_with_label("裁剪/分段");
     GtkWidget *btn_done = gtk_button_new_with_label("完成并复制");
     gtk_style_context_add_class(gtk_widget_get_style_context(btn_done), "sholuna-accent");
     GtkWidget *btn_pin = gtk_button_new_with_label("贴图");
     GtkWidget *btn_cancel = gtk_button_new_with_label("取消");
 
+    g_signal_connect(btn_dir, "clicked", G_CALLBACK(ls_toggle_dir_cb), NULL);
     g_signal_connect(g_ls.btn_auto, "clicked", G_CALLBACK(ls_toggle_auto_cb), NULL);
+    g_signal_connect(btn_crop, "clicked", G_CALLBACK(ls_finish_cb), GINT_TO_POINTER(2));
     g_signal_connect(btn_done, "clicked", G_CALLBACK(ls_finish_cb), GINT_TO_POINTER(0));
     g_signal_connect(btn_pin, "clicked", G_CALLBACK(ls_finish_cb), GINT_TO_POINTER(1));
     g_signal_connect(btn_cancel, "clicked", G_CALLBACK(ls_cancel_cb), NULL);
 
     gtk_box_pack_start(GTK_BOX(box), g_ls.lbl_info, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(box), btn_dir, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), g_ls.btn_auto, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), btn_crop, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), btn_done, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), btn_pin, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box), btn_cancel, FALSE, FALSE, 0);

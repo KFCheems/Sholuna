@@ -62,6 +62,9 @@ void config_init_defaults(PixConfig *cfg) {
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
     snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s/Pictures/Sholuna", home);
+    snprintf(cfg->save_format, sizeof(cfg->save_format), "png");
+    cfg->save_quality = 92;
+    snprintf(cfg->filename_tpl, sizeof(cfg->filename_tpl), "Sholuna_%%Y%%m%%d_%%H%%M%%S");
     cfg->copy_mode = COPY_MODE_AUTO;
     cfg->png_level = 6;
     cfg->auto_save = true;
@@ -70,17 +73,26 @@ void config_init_defaults(PixConfig *cfg) {
     cfg->show_notify = true;
     cfg->pin_dblclick_thumb = true;
     cfg->beautify_enabled = false;
+    cfg->beautify_preset = BEAUTIFY_TRANSPARENT;
     cfg->beautify_radius = 12;
     cfg->beautify_shadow = 16;
+    cfg->beautify_padding = 24;
     cfg->beautify_transparent = true;
+    cfg->watermark_text[0] = '\0';
+    cfg->hidden_tools_mask = 0;
     cfg->pin_auto_ocr = true;
     cfg->pin_shadow = true;
+    snprintf(cfg->pin_border_hex, sizeof(cfg->pin_border_hex), "#21A6F2");
+    cfg->pin_border_width = 1;
     cfg->show_float_ball = false;
     cfg->delay_sec = 3;
     cfg->rec_fps = 24;
     snprintf(cfg->rec_fmt, sizeof(cfg->rec_fmt), "gif");
     cfg->rec_keymouse_fx = true;
     cfg->rec_trim_preview = true;
+    cfg->rec_sys_audio = false;
+    cfg->rec_mic_audio = false;
+    cfg->rec_webcam = false;
     cfg->scroll_interval_ms = 260;
     cfg->scroll_steps = 4;
     snprintf(cfg->ai_api_url, sizeof(cfg->ai_api_url), "http://127.0.0.1:11434/v1/chat/completions");
@@ -88,6 +100,7 @@ void config_init_defaults(PixConfig *cfg) {
     cfg->ai_api_key[0] = '\0';
     snprintf(cfg->ai_target_lang, sizeof(cfg->ai_target_lang), "简体中文");
     cfg->hotkeys_enabled = true;
+    cfg->hk_disable_fullscreen = false;
     snprintf(cfg->hk_snip, sizeof(cfg->hk_snip), "Ctrl+1");
     snprintf(cfg->hk_delay, sizeof(cfg->hk_delay), "Alt+1");
     snprintf(cfg->hk_snip_copy, sizeof(cfg->hk_snip_copy), "Ctrl+Alt+1");
@@ -136,6 +149,13 @@ bool config_load(PixConfig *cfg) {
 
         if (strcmp(k, "save_dir") == 0 && *v) {
             snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s", v);
+        } else if (strcmp(k, "save_format") == 0 && *v) {
+            snprintf(cfg->save_format, sizeof(cfg->save_format), "%s", v);
+        } else if (strcmp(k, "save_quality") == 0) {
+            int q = atoi(v);
+            cfg->save_quality = q < 1 ? 1 : (q > 100 ? 100 : q);
+        } else if (strcmp(k, "filename_tpl") == 0 && *v) {
+            snprintf(cfg->filename_tpl, sizeof(cfg->filename_tpl), "%s", v);
         } else if (strcmp(k, "copy_mode") == 0) {
             int m = atoi(v);
             if (m >= COPY_MODE_AUTO && m <= COPY_MODE_IMAGE) cfg->copy_mode = (CopyMode)m;
@@ -154,18 +174,33 @@ bool config_load(PixConfig *cfg) {
             cfg->pin_dblclick_thumb = parse_bool(v);
         } else if (strcmp(k, "beautify_enabled") == 0) {
             cfg->beautify_enabled = parse_bool(v);
+        } else if (strcmp(k, "beautify_preset") == 0) {
+            int bp = atoi(v);
+            if (bp >= 0 && bp < BEAUTIFY_PRESET_COUNT) cfg->beautify_preset = bp;
         } else if (strcmp(k, "beautify_radius") == 0) {
             int r = atoi(v);
             cfg->beautify_radius = r < 0 ? 0 : (r > 48 ? 48 : r);
         } else if (strcmp(k, "beautify_shadow") == 0) {
             int sh = atoi(v);
             cfg->beautify_shadow = sh < 0 ? 0 : (sh > 48 ? 48 : sh);
+        } else if (strcmp(k, "beautify_padding") == 0) {
+            int pd = atoi(v);
+            cfg->beautify_padding = pd < 0 ? 0 : (pd > 96 ? 96 : pd);
         } else if (strcmp(k, "beautify_transparent") == 0) {
             cfg->beautify_transparent = parse_bool(v);
+        } else if (strcmp(k, "watermark_text") == 0) {
+            snprintf(cfg->watermark_text, sizeof(cfg->watermark_text), "%s", v);
+        } else if (strcmp(k, "hidden_tools_mask") == 0) {
+            cfg->hidden_tools_mask = (uint32_t)strtoul(v, NULL, 10);
         } else if (strcmp(k, "pin_auto_ocr") == 0) {
             cfg->pin_auto_ocr = parse_bool(v);
         } else if (strcmp(k, "pin_shadow") == 0) {
             cfg->pin_shadow = parse_bool(v);
+        } else if (strcmp(k, "pin_border_hex") == 0 && *v) {
+            snprintf(cfg->pin_border_hex, sizeof(cfg->pin_border_hex), "%s", v);
+        } else if (strcmp(k, "pin_border_width") == 0) {
+            int bw = atoi(v);
+            cfg->pin_border_width = bw < 0 ? 0 : (bw > 6 ? 6 : bw);
         } else if (strcmp(k, "show_float_ball") == 0) {
             cfg->show_float_ball = parse_bool(v);
         } else if (strcmp(k, "delay_sec") == 0) {
@@ -180,6 +215,12 @@ bool config_load(PixConfig *cfg) {
             cfg->rec_keymouse_fx = parse_bool(v);
         } else if (strcmp(k, "rec_trim_preview") == 0) {
             cfg->rec_trim_preview = parse_bool(v);
+        } else if (strcmp(k, "rec_sys_audio") == 0) {
+            cfg->rec_sys_audio = parse_bool(v);
+        } else if (strcmp(k, "rec_mic_audio") == 0) {
+            cfg->rec_mic_audio = parse_bool(v);
+        } else if (strcmp(k, "rec_webcam") == 0) {
+            cfg->rec_webcam = parse_bool(v);
         } else if (strcmp(k, "scroll_interval_ms") == 0) {
             int ms = atoi(v);
             cfg->scroll_interval_ms = ms < 100 ? 100 : (ms > 2000 ? 2000 : ms);
@@ -196,6 +237,8 @@ bool config_load(PixConfig *cfg) {
             snprintf(cfg->ai_target_lang, sizeof(cfg->ai_target_lang), "%s", v);
         } else if (strcmp(k, "hotkeys_enabled") == 0) {
             cfg->hotkeys_enabled = parse_bool(v);
+        } else if (strcmp(k, "hk_disable_fullscreen") == 0) {
+            cfg->hk_disable_fullscreen = parse_bool(v);
         } else if (strcmp(k, "hk_snip") == 0) {
             snprintf(cfg->hk_snip, sizeof(cfg->hk_snip), "%s", v);
         } else if (strcmp(k, "hk_delay") == 0) {
@@ -236,6 +279,9 @@ bool config_save(const PixConfig *cfg) {
     fprintf(fp,
         "[General]\n"
         "save_dir=%s\n"
+        "save_format=%s\n"
+        "save_quality=%d\n"
+        "filename_tpl=%s\n"
         "copy_mode=%d\n"
         "png_level=%d\n"
         "auto_save=%s\n"
@@ -244,20 +290,29 @@ bool config_save(const PixConfig *cfg) {
         "show_notify=%s\n"
         "show_float_ball=%s\n"
         "delay_sec=%d\n"
+        "hidden_tools_mask=%u\n"
         "\n[Beautify]\n"
         "beautify_enabled=%s\n"
+        "beautify_preset=%d\n"
         "beautify_radius=%d\n"
         "beautify_shadow=%d\n"
+        "beautify_padding=%d\n"
         "beautify_transparent=%s\n"
+        "watermark_text=%s\n"
         "\n[Pin]\n"
         "pin_dblclick_thumb=%s\n"
         "pin_auto_ocr=%s\n"
         "pin_shadow=%s\n"
+        "pin_border_hex=%s\n"
+        "pin_border_width=%d\n"
         "\n[Record]\n"
         "rec_fps=%d\n"
         "rec_fmt=%s\n"
         "rec_keymouse_fx=%s\n"
         "rec_trim_preview=%s\n"
+        "rec_sys_audio=%s\n"
+        "rec_mic_audio=%s\n"
+        "rec_webcam=%s\n"
         "\n[LongShot]\n"
         "scroll_interval_ms=%d\n"
         "scroll_steps=%d\n"
@@ -268,6 +323,7 @@ bool config_save(const PixConfig *cfg) {
         "ai_target_lang=%s\n"
         "\n[Hotkeys]\n"
         "hotkeys_enabled=%s\n"
+        "hk_disable_fullscreen=%s\n"
         "hk_snip=%s\n"
         "hk_delay=%s\n"
         "hk_snip_copy=%s\n"
@@ -279,6 +335,9 @@ bool config_save(const PixConfig *cfg) {
         "hk_record=%s\n"
         "hk_translate=%s\n",
         cfg->save_dir,
+        cfg->save_format,
+        cfg->save_quality,
+        cfg->filename_tpl,
         (int)cfg->copy_mode,
         cfg->png_level,
         cfg->auto_save ? "true" : "false",
@@ -287,17 +346,26 @@ bool config_save(const PixConfig *cfg) {
         cfg->show_notify ? "true" : "false",
         cfg->show_float_ball ? "true" : "false",
         cfg->delay_sec,
+        cfg->hidden_tools_mask,
         cfg->beautify_enabled ? "true" : "false",
+        cfg->beautify_preset,
         cfg->beautify_radius,
         cfg->beautify_shadow,
+        cfg->beautify_padding,
         cfg->beautify_transparent ? "true" : "false",
+        cfg->watermark_text,
         cfg->pin_dblclick_thumb ? "true" : "false",
         cfg->pin_auto_ocr ? "true" : "false",
         cfg->pin_shadow ? "true" : "false",
+        cfg->pin_border_hex,
+        cfg->pin_border_width,
         cfg->rec_fps,
         cfg->rec_fmt,
         cfg->rec_keymouse_fx ? "true" : "false",
         cfg->rec_trim_preview ? "true" : "false",
+        cfg->rec_sys_audio ? "true" : "false",
+        cfg->rec_mic_audio ? "true" : "false",
+        cfg->rec_webcam ? "true" : "false",
         cfg->scroll_interval_ms,
         cfg->scroll_steps,
         cfg->ai_api_url,
@@ -305,6 +373,7 @@ bool config_save(const PixConfig *cfg) {
         cfg->ai_api_key,
         cfg->ai_target_lang,
         cfg->hotkeys_enabled ? "true" : "false",
+        cfg->hk_disable_fullscreen ? "true" : "false",
         cfg->hk_snip,
         cfg->hk_delay,
         cfg->hk_snip_copy,
@@ -390,24 +459,42 @@ void history_add(const char *path, int w, int h, int64_t size_bytes) {
     if (!g_app.headless_mode) tray_rebuild_menu();
 }
 
+void history_remove_path(const char *path) {
+    if (!path || !*path) return;
+    for (int i = 0; i < g_app.history_count; i++) {
+        if (strcmp(g_app.history[i].path, path) == 0) {
+            memmove(&g_app.history[i], &g_app.history[i + 1],
+                    (size_t)(g_app.history_count - i - 1) * sizeof(HistoryItem));
+            g_app.history_count--;
+            if (!g_app.headless_mode) tray_rebuild_menu();
+            return;
+        }
+    }
+}
+
 void history_scan_existing(void) {
     g_app.history_count = 0;
     DIR *d = opendir(g_app.cfg.save_dir);
     if (!d) return;
 
-    HistoryItem tmp[128];
+    HistoryItem tmp[256];
     int n = 0;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && n < 128) {
+    while ((ent = readdir(d)) != NULL && n < 256) {
         if (ent->d_name[0] == '.') continue;
-        if (!has_ext_ci(ent->d_name, ".png")) continue;
+        bool match = has_ext_ci(ent->d_name, ".png") || has_ext_ci(ent->d_name, ".jpg") ||
+                     has_ext_ci(ent->d_name, ".jpeg") || has_ext_ci(ent->d_name, ".webp") ||
+                     has_ext_ci(ent->d_name, ".avif") || has_ext_ci(ent->d_name, ".bmp") ||
+                     has_ext_ci(ent->d_name, ".gif") || has_ext_ci(ent->d_name, ".apng") ||
+                     has_ext_ci(ent->d_name, ".pdf") || has_ext_ci(ent->d_name, ".mp4");
+        if (!match) continue;
         char full[PATH_MAX];
         int r = snprintf(full, sizeof(full), "%s/%s", g_app.cfg.save_dir, ent->d_name);
         if (r <= 0 || r >= (int)sizeof(full)) continue;
         struct stat st;
         if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         int w = 0, h = 0;
-        read_png_dims_fast(full, &w, &h);
+        if (has_ext_ci(ent->d_name, ".png")) read_png_dims_fast(full, &w, &h);
         snprintf(tmp[n].path, sizeof(tmp[n].path), "%s", full);
         tmp[n].w = w;
         tmp[n].h = h;
