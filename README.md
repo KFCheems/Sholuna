@@ -1,5 +1,7 @@
 # Sholuna
 
+**English** | [简体中文](README_zh.md)
+
 **Pure C11 lossless screenshot, Pin-to-screen, vertical/horizontal scrolling capture, VAAPI GPU screen recorder, pure-C QR/barcode decoder, SQLite FTS5 OCR search, local VLM `Ask AI` copilot & visual diff suite for Linux X11.**
 
 > Native open-source screenshot & floating Pin suite written from scratch in pure C for Linux X11 desktops.
