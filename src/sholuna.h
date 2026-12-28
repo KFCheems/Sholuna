@@ -14,7 +14,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "5.1.0"
+#define SHOLUNA_VERSION "5.2.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 64
 #define MAX_PINS 64
@@ -172,6 +172,7 @@ typedef struct {
 typedef struct {
     char save_dir[PATH_MAX];
     char save_format[16];     /* "png", "jpg", "webp", "avif", "bmp", "pdf" */
+    char ui_theme[16];        /* "light" (default Moonlight Pearl) or "dark" */
     int save_quality;         /* 1..100 */
     char filename_tpl[128];   /* e.g. "Sholuna_%Y%m%d_%H%M%S" */
     CopyMode copy_mode;
@@ -268,6 +269,11 @@ extern PixApp g_app;
 
 /* theme.c */
 void theme_init(void);
+bool theme_is_dark(void);
+void theme_reload(void);
+void theme_apply_window(GtkWidget *win);
+void theme_apply_hud_window(GtkWidget *win);
+void theme_apply_menu(GtkWidget *menu);
 void theme_apply_dark_window(GtkWidget *win);
 void theme_apply_dark_menu(GtkWidget *menu);
 void float_ball_set_visible(bool show);

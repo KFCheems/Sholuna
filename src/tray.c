@@ -242,7 +242,7 @@ void tray_rebuild_menu(void) {
 }
 
 typedef struct {
-    GtkWidget *dlg, *e_dir, *c_fmt, *s_qual, *e_tpl, *c_mode, *s_png, *k_auto, *k_not, *k_ball, *s_delay;
+    GtkWidget *dlg, *e_dir, *c_fmt, *s_qual, *e_tpl, *c_theme, *c_mode, *s_png, *k_auto, *k_not, *k_ball, *s_delay;
     GtkWidget *k_2x, *k_mag, *k_beautify, *c_bpreset, *s_rad, *s_shd, *s_bpad, *e_wm, *k_trans;
     GtkWidget *k_thumb, *k_pocr, *k_pshd, *e_phex, *s_pwid;
     GtkWidget *c_rfmt, *c_rfps, *k_fx, *k_trim, *k_sysa, *k_mica, *k_cam, *k_mouse, *k_hw, *c_cd, *c_sysd, *c_micd, *s_siv;
@@ -386,9 +386,9 @@ static GtkWidget *make_card(GtkWidget *parent, const char *subtitle) {
 void tray_show_preferences(void) {
     PrefsUi ui = {0};
     GtkWidget *dlg = gtk_dialog_new_with_buttons(
-        "Sholuna 5.1 偏好设置", NULL, GTK_DIALOG_MODAL,
+        "Sholuna 5.2 偏好设置", NULL, GTK_DIALOG_MODAL,
         "取消", GTK_RESPONSE_CANCEL, "保存设置", GTK_RESPONSE_ACCEPT, NULL);
-    gtk_window_set_default_size(GTK_WINDOW(dlg), 820, 600);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 840, 620);
     theme_apply_dark_window(dlg);
     GtkWidget *save_btn = gtk_dialog_get_widget_for_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
     if (save_btn) gtk_style_context_add_class(gtk_widget_get_style_context(save_btn), "sholuna-accent");
@@ -399,9 +399,10 @@ void tray_show_preferences(void) {
     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     GtkWidget *sidebar = gtk_stack_sidebar_new();
     GtkWidget *stack = gtk_stack_new();
-    gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_SLIDE_UP_DOWN);
+    gtk_stack_set_transition_duration(GTK_STACK(stack), 200);
     gtk_stack_sidebar_set_stack(GTK_STACK_SIDEBAR(sidebar), GTK_STACK(stack));
-    gtk_widget_set_size_request(sidebar, 168, -1);
+    gtk_widget_set_size_request(sidebar, 176, -1);
     gtk_box_pack_start(GTK_BOX(hbox), sidebar, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(hbox), stack, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(content), hbox, TRUE, TRUE, 0);
@@ -439,7 +440,13 @@ void tray_show_preferences(void) {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(ui.s_png), g_app.cfg.png_level);
     add_row(c1a, "PNG 无损压缩 (0-9):", ui.s_png);
 
-    GtkWidget *c1b = make_card(p1, "剪贴板与交互");
+    GtkWidget *c1b = make_card(p1, "剪贴板与外观");
+    ui.c_theme = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_theme), "浅色 · 月光琉璃 (推荐)");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_theme), "深色 · 暗夜磨砂");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(ui.c_theme), theme_is_dark() ? 1 : 0);
+    add_row(c1b, "外观主题:", ui.c_theme);
+
     ui.c_mode = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "智能无损 [推荐：聊天防压缩 / 网页直贴]");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(ui.c_mode), "仅无损文件模式");
@@ -736,6 +743,8 @@ void tray_show_preferences(void) {
         if (sf) { snprintf(g_app.cfg.save_format, sizeof(g_app.cfg.save_format), "%s", sf); g_free(sf); }
         g_app.cfg.save_quality = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.s_qual));
         snprintf(g_app.cfg.filename_tpl, sizeof(g_app.cfg.filename_tpl), "%s", gtk_entry_get_text(GTK_ENTRY(ui.e_tpl)));
+        snprintf(g_app.cfg.ui_theme, sizeof(g_app.cfg.ui_theme), "%s",
+                 gtk_combo_box_get_active(GTK_COMBO_BOX(ui.c_theme)) == 1 ? "dark" : "light");
         g_app.cfg.copy_mode = (CopyMode)gtk_combo_box_get_active(GTK_COMBO_BOX(ui.c_mode));
         g_app.cfg.png_level = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.s_png));
         g_app.cfg.delay_sec = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(ui.s_delay));
@@ -787,11 +796,12 @@ void tray_show_preferences(void) {
 
         config_ensure_dirs(&g_app.cfg);
         config_save(&g_app.cfg);
+        theme_reload();
         hotkey_reload();
         float_ball_set_visible(g_app.cfg.show_float_ball);
         history_scan_existing();
         tray_rebuild_menu();
-        sholuna_notify("Sholuna 5.0", "偏好设置与全局快捷键已保存");
+        sholuna_notify("Sholuna 5.2", "偏好设置、外观主题与快捷键已保存");
     }
     gtk_widget_destroy(dlg);
 }
@@ -802,7 +812,7 @@ void tray_init(void) {
     g_ind = app_indicator_new("sholuna", "sholuna", APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
 #pragma GCC diagnostic pop
     app_indicator_set_status(g_ind, APP_INDICATOR_STATUS_ACTIVE);
-    app_indicator_set_title(g_ind, "Sholuna 5.0 高清无损截图贴图");
+    app_indicator_set_title(g_ind, "Sholuna 5.2 高清无损截图贴图");
     g_menu = gtk_menu_new();
     g_object_ref_sink(g_menu);
     app_indicator_set_menu(g_ind, GTK_MENU(g_menu));

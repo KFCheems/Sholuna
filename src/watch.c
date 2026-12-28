@@ -163,14 +163,14 @@ void watch_start(Rect r) {
 
     GtkWidget *hw = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(hw), "Sholuna 区域监控");
-    gtk_window_set_decorated(GTK_WINDOW(hw), FALSE);
+    theme_apply_hud_window(hw);
     gtk_window_set_keep_above(GTK_WINDOW(hw), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(hw), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(hw), "sholuna-hud");
     g_signal_connect(hw, "delete-event", G_CALLBACK(on_watch_delete), NULL);
     g_signal_connect(hw, "key-press-event", G_CALLBACK(on_watch_key), NULL);
 
     GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hb), "sholuna-hud");
     g_ws.lbl_status = gtk_label_new("监控中 · 变动 0.00% · 触发 0 次");
     GtkWidget *lt = gtk_label_new("阈值%:");
     g_ws.spin_thr = gtk_spin_button_new_with_range(0.1, 50.0, 0.5);

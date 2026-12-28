@@ -449,12 +449,12 @@ static void pin_show_find_bar(PinWin *p) {
         return;
     }
     GtkWidget *fb = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_decorated(GTK_WINDOW(fb), FALSE);
+    theme_apply_hud_window(fb);
     gtk_window_set_keep_above(GTK_WINDOW(fb), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(fb), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(fb), "sholuna-hud");
 
     GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hb), "sholuna-hud");
     p->find_entry = gtk_entry_new();
     gtk_entry_set_width_chars(GTK_ENTRY(p->find_entry), 16);
     gtk_entry_set_placeholder_text(GTK_ENTRY(p->find_entry), "搜图中文字...");
@@ -867,14 +867,13 @@ static void pin_toggle_edit_mode(PinWin *p) {
     pin_update_size(p);
 
     GtkWidget *bar = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_decorated(GTK_WINDOW(bar), FALSE);
+    theme_apply_hud_window(bar);
     gtk_window_set_keep_above(GTK_WINDOW(bar), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(bar), TRUE);
     gtk_window_set_skip_pager_hint(GTK_WINDOW(bar), TRUE);
     gtk_window_set_accept_focus(GTK_WINDOW(bar), FALSE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(bar), "sholuna-hud");
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-    gtk_container_set_border_width(GTK_CONTAINER(vbox), 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(vbox), "sholuna-hud");
 
     GtkWidget *row1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
     const struct { const char *lbl; const char *tip; int id; } defs[] = {
@@ -917,15 +916,26 @@ static void pin_toggle_edit_mode(PinWin *p) {
     GtkWidget *row2 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     static const char *const CNAMES[6] = {"红", "橙", "黄", "绿", "蓝", "白"};
     static const char *const CHEX[6] = {"#ED3D3D", "#FA8F24", "#FACC1A", "#2EC759", "#21A6F2", "#FFFFFF"};
+    bool dk = theme_is_dark();
     for (int i = 0; i < 6; i++) {
         GtkWidget *cb = gtk_button_new_with_label(CNAMES[i]);
+        const char *bh = (!dk && i == 5) ? "#94A3B8" : CHEX[i];
         char css[512];
-        snprintf(css, sizeof(css),
-                 "button { background-image: none; background-color: #242A38; color: #F1F5F9;"
-                 " border: 1px solid rgba(255,255,255,0.14); border-bottom: 3px solid %s;"
-                 " padding: 2px 9px; min-height: 22px; }"
-                 " button.sholuna-active { background-color: rgba(29,155,240,0.32); border-color: #33ACFA; border-bottom: 3px solid %s; }"
-                 " button label { color: #F1F5F9; }", CHEX[i], CHEX[i]);
+        if (dk) {
+            snprintf(css, sizeof(css),
+                     "button { background-image: none; background-color: #242A38; color: #F1F5F9;"
+                     " border: 1px solid rgba(255,255,255,0.14); border-bottom: 3px solid %s;"
+                     " border-radius: 9px; padding: 2px 9px; min-height: 22px; }"
+                     " button.sholuna-active { background-color: rgba(56,189,248,0.28); border-color: #38BDF8; border-bottom: 3px solid %s; }"
+                     " button label { color: #F1F5F9; }", bh, bh);
+        } else {
+            snprintf(css, sizeof(css),
+                     "button { background-image: none; background-color: #FFFFFF; color: #1E293B;"
+                     " border: 1px solid rgba(148,163,184,0.34); border-bottom: 3px solid %s;"
+                     " border-radius: 9px; padding: 2px 9px; min-height: 22px; }"
+                     " button.sholuna-active { background-color: #DBEAFE; border-color: #3B82F6; border-bottom: 3px solid %s; }"
+                     " button label { color: #1E293B; }", bh, bh);
+        }
         GtkCssProvider *pr = gtk_css_provider_new();
         gtk_css_provider_load_from_data(pr, css, -1, NULL);
         gtk_style_context_add_provider(gtk_widget_get_style_context(cb),
@@ -984,7 +994,7 @@ static gboolean on_pin_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     int sw = cairo_image_surface_get_width(p->surf), sh = cairo_image_surface_get_height(p->surf);
     int pad = pin_shadow_pad(p);
     double iw = ww - pad * 2, ih = wh - pad * 2;
-    double rad = p->has_shadow && !p->thumb_mode ? 8.0 : 0.0;
+    double rad = p->has_shadow && !p->thumb_mode ? 10.0 : 0.0;
 
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0, 0, 0, 0);
@@ -1093,16 +1103,23 @@ static gboolean on_pin_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
 
     /* Live indicator badge */
     if (p->is_live) {
-        round_clip_pin(cr, pad + 6, pad + 6, 46, 18, 9);
-        cairo_set_source_rgba(cr, 0.08, 0.10, 0.14, 0.82); cairo_fill(cr);
-        cairo_arc(cr, pad + 15, pad + 15, 3.5, 0, 2 * M_PI);
+        bool dk = theme_is_dark();
+        round_clip_pin(cr, pad + 6, pad + 6, 48, 20, 10);
+        if (dk) cairo_set_source_rgba(cr, 0.08, 0.10, 0.14, 0.84);
+        else cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.94);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, dk ? 1.0 : 0.58, dk ? 1.0 : 0.64, dk ? 1.0 : 0.72, dk ? 0.16 : 0.42);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        cairo_arc(cr, pad + 15, pad + 16, 3.5, 0, 2 * M_PI);
         if (p->live_paused) cairo_set_source_rgb(cr, 0.95, 0.65, 0.15);
-        else cairo_set_source_rgb(cr, 0.20, 0.90, 0.45);
+        else cairo_set_source_rgb(cr, 0.06, 0.73, 0.51);
         cairo_fill(cr);
-        cairo_set_source_rgb(cr, 1, 1, 1);
+        if (dk) cairo_set_source_rgb(cr, 1, 1, 1);
+        else cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
         cairo_select_font_face(cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
         cairo_set_font_size(cr, 9);
-        cairo_move_to(cr, pad + 22, pad + 18);
+        cairo_move_to(cr, pad + 22, pad + 19);
         cairo_show_text(cr, p->live_paused ? "PAUS" : "LIVE");
     }
 
@@ -1119,15 +1136,23 @@ static gboolean on_pin_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     }
 
     if (p->hud_text[0]) {
+        bool dk = theme_is_dark();
         PangoLayout *lo = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 9");
         pango_layout_set_font_description(lo, fd);
         pango_layout_set_text(lo, p->hud_text, -1);
         int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
-        round_clip_pin(cr, pad + 8, pad + 8, tw + 12, th + 6, 4);
-        cairo_set_source_rgba(cr, 0.08, 0.09, 0.12, 0.88); cairo_fill(cr);
-        cairo_set_source_rgb(cr, 1, 1, 1);
-        cairo_move_to(cr, pad + 14, pad + 11); pango_cairo_show_layout(cr, lo);
+        double pw = tw + 16.0, ph = th + 8.0;
+        round_clip_pin(cr, pad + 8, pad + 8, pw, ph, ph * 0.5);
+        if (dk) cairo_set_source_rgba(cr, 0.08, 0.10, 0.15, 0.88);
+        else cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.94);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, dk ? 1.0 : 0.58, dk ? 1.0 : 0.64, dk ? 1.0 : 0.72, dk ? 0.16 : 0.42);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        if (dk) cairo_set_source_rgb(cr, 0.95, 0.97, 1.0);
+        else cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+        cairo_move_to(cr, pad + 16, pad + 12); pango_cairo_show_layout(cr, lo);
         pango_font_description_free(fd); g_object_unref(lo);
     }
     return TRUE;

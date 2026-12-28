@@ -872,7 +872,7 @@ static int run_self_test(void) {
     {
         actions_load();
         int ac = actions_count();
-        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.1.0 schema verified\n", ac);
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.2.0 schema verified\n", ac);
     }
 
     /* 19. Pure-C Code 39 + 90-deg Vertical EAN-13 + High-version QR (v15+) roundtrip */

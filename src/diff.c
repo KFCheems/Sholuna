@@ -145,7 +145,9 @@ static cairo_surface_t *diff_render_current(DiffCtx *ctx) {
     if (ctx->mode == 2 && ctx->heat) return surface_clone_rgb24(ctx->heat);
     cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_RGB24, ctx->w, ctx->h);
     cairo_t *cr = cairo_create(out);
-    cairo_set_source_rgb(cr, 0.09, 0.10, 0.14); cairo_paint(cr);
+    if (theme_is_dark()) cairo_set_source_rgb(cr, 0.09, 0.10, 0.14);
+    else cairo_set_source_rgb(cr, 0.933, 0.949, 0.973);
+    cairo_paint(cr);
     if (ctx->mode == 0) {
         int sx = (int)(ctx->w * ctx->split);
         cairo_save(cr); cairo_rectangle(cr, 0, 0, sx, ctx->h); cairo_clip(cr);
@@ -163,10 +165,23 @@ static cairo_surface_t *diff_render_current(DiffCtx *ctx) {
     return out;
 }
 
+static void diff_round_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
+    double rr = fmin(r, fmin(w, h) * 0.5);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w - rr, y + rr, rr, -M_PI * 0.5, 0);
+    cairo_arc(cr, x + w - rr, y + h - rr, rr, 0, M_PI * 0.5);
+    cairo_arc(cr, x + rr, y + h - rr, rr, M_PI * 0.5, M_PI);
+    cairo_arc(cr, x + rr, y + rr, rr, M_PI, M_PI * 1.5);
+    cairo_close_path(cr);
+}
+
 static gboolean diff_draw_cb(GtkWidget *w, cairo_t *cr, gpointer d) {
     DiffCtx *ctx = d;
+    bool dk = theme_is_dark();
     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
-    cairo_set_source_rgb(cr, 0.08, 0.09, 0.12); cairo_paint(cr);
+    if (dk) cairo_set_source_rgb(cr, 0.08, 0.09, 0.12);
+    else cairo_set_source_rgb(cr, 0.933, 0.949, 0.973);
+    cairo_paint(cr);
     double sc = fmin((double)(ww - 16) / ctx->w, (double)(wh - 16) / ctx->h);
     if (sc > 4.0) sc = 4.0;
     double dw = ctx->w * sc, dh = ctx->h * sc;
@@ -205,21 +220,33 @@ static gboolean diff_draw_cb(GtkWidget *w, cairo_t *cr, gpointer d) {
     cairo_text_extents(cr, ctx->lbl_a, &ea);
     double wa = ea.x_advance + 16.0;
     if (wa > dw * 0.45) wa = dw * 0.45;
-    cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.78);
-    cairo_rectangle(cr, ox + 8, oy + 8, wa, 22); cairo_fill(cr);
-    cairo_save(cr); cairo_rectangle(cr, ox + 8, oy + 8, wa, 22); cairo_clip(cr);
-    cairo_set_source_rgb(cr, 0.92, 0.95, 0.98);
-    cairo_move_to(cr, ox + 16, oy + 23); cairo_show_text(cr, ctx->lbl_a);
+    diff_round_rect(cr, ox + 8, oy + 8, wa, 24, 8);
+    if (dk) cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.80);
+    else cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.93);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, dk ? 1.0 : 0.58, dk ? 1.0 : 0.64, dk ? 1.0 : 0.72, dk ? 0.14 : 0.36);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    cairo_save(cr); cairo_rectangle(cr, ox + 8, oy + 8, wa, 24); cairo_clip(cr);
+    if (dk) cairo_set_source_rgb(cr, 0.92, 0.95, 0.98);
+    else cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
+    cairo_move_to(cr, ox + 16, oy + 24); cairo_show_text(cr, ctx->lbl_a);
     cairo_restore(cr);
     if (ctx->mode != 2) {
         cairo_text_extents(cr, ctx->lbl_b, &eb);
         double wb = eb.x_advance + 16.0;
         if (wb > dw * 0.45) wb = dw * 0.45;
-        cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.78);
-        cairo_rectangle(cr, ox + dw - wb - 8, oy + 8, wb, 22); cairo_fill(cr);
-        cairo_save(cr); cairo_rectangle(cr, ox + dw - wb - 8, oy + 8, wb, 22); cairo_clip(cr);
-        cairo_set_source_rgb(cr, 0.13, 0.83, 0.93);
-        cairo_move_to(cr, ox + dw - wb, oy + 23); cairo_show_text(cr, ctx->lbl_b);
+        diff_round_rect(cr, ox + dw - wb - 8, oy + 8, wb, 24, 8);
+        if (dk) cairo_set_source_rgba(cr, 0.06, 0.08, 0.12, 0.80);
+        else cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.93);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, dk ? 1.0 : 0.58, dk ? 1.0 : 0.64, dk ? 1.0 : 0.72, dk ? 0.14 : 0.36);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        cairo_save(cr); cairo_rectangle(cr, ox + dw - wb - 8, oy + 8, wb, 24); cairo_clip(cr);
+        if (dk) cairo_set_source_rgb(cr, 0.22, 0.74, 0.97);
+        else cairo_set_source_rgb(cr, 0.15, 0.39, 0.92);
+        cairo_move_to(cr, ox + dw - wb, oy + 24); cairo_show_text(cr, ctx->lbl_b);
         cairo_restore(cr);
     }
     return TRUE;

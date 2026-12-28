@@ -1062,13 +1062,13 @@ void recorder_start(Rect r) {
 
     GtkWidget *hw = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(hw), "Sholuna 录屏");
-    gtk_window_set_decorated(GTK_WINDOW(hw), FALSE);
+    theme_apply_hud_window(hw);
     gtk_window_set_keep_above(GTK_WINDOW(hw), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(hw), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(hw), "sholuna-hud");
     g_signal_connect(hw, "delete-event", G_CALLBACK(on_rec_delete), NULL);
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_style_context_add_class(gtk_widget_get_style_context(box), "sholuna-hud");
     g_rec.combo_fmt = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_rec.combo_fmt), "GIF");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_rec.combo_fmt), "MP4");

@@ -63,6 +63,7 @@ void config_init_defaults(PixConfig *cfg) {
     if (!home) home = "/tmp";
     snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s/Pictures/Sholuna", home);
     snprintf(cfg->save_format, sizeof(cfg->save_format), "png");
+    snprintf(cfg->ui_theme, sizeof(cfg->ui_theme), "light");
     cfg->save_quality = 92;
     snprintf(cfg->filename_tpl, sizeof(cfg->filename_tpl), "Sholuna_%%Y%%m%%d_%%H%%M%%S");
     cfg->copy_mode = COPY_MODE_AUTO;
@@ -158,6 +159,8 @@ bool config_load(PixConfig *cfg) {
             snprintf(cfg->save_dir, sizeof(cfg->save_dir), "%s", v);
         } else if (strcmp(k, "save_format") == 0 && *v) {
             snprintf(cfg->save_format, sizeof(cfg->save_format), "%s", v);
+        } else if (strcmp(k, "ui_theme") == 0 && *v) {
+            snprintf(cfg->ui_theme, sizeof(cfg->ui_theme), "%s", (strcmp(v, "dark") == 0) ? "dark" : "light");
         } else if (strcmp(k, "save_quality") == 0) {
             int q = atoi(v);
             cfg->save_quality = q < 1 ? 1 : (q > 100 ? 100 : q);
@@ -304,6 +307,7 @@ bool config_save(const PixConfig *cfg) {
         "[General]\n"
         "save_dir=%s\n"
         "save_format=%s\n"
+        "ui_theme=%s\n"
         "save_quality=%d\n"
         "filename_tpl=%s\n"
         "copy_mode=%d\n"
@@ -367,6 +371,7 @@ bool config_save(const PixConfig *cfg) {
         "hk_translate=%s\n",
         cfg->save_dir,
         cfg->save_format,
+        cfg->ui_theme[0] ? cfg->ui_theme : "light",
         cfg->save_quality,
         cfg->filename_tpl,
         (int)cfg->copy_mode,

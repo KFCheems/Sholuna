@@ -1173,9 +1173,10 @@ void ai_ask_run_on_surface(cairo_surface_t *surf) {
     gtk_text_view_set_left_margin(GTK_TEXT_VIEW(ctx->tv), 8);
     gtk_text_view_set_right_margin(GTK_TEXT_VIEW(ctx->tv), 8);
     ctx->buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ctx->tv));
-    gtk_text_buffer_create_tag(ctx->buf, "user-tag", "foreground", "#38BDF8", "weight", PANGO_WEIGHT_BOLD, NULL);
-    gtk_text_buffer_create_tag(ctx->buf, "ai-tag", "foreground", "#4ADE80", "weight", PANGO_WEIGHT_BOLD, NULL);
-    gtk_text_buffer_create_tag(ctx->buf, "err-tag", "foreground", "#F87171", "weight", PANGO_WEIGHT_BOLD, NULL);
+    bool dk = theme_is_dark();
+    gtk_text_buffer_create_tag(ctx->buf, "user-tag", "foreground", dk ? "#38BDF8" : "#2563EB", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_buffer_create_tag(ctx->buf, "ai-tag", "foreground", dk ? "#4ADE80" : "#059669", "weight", PANGO_WEIGHT_BOLD, NULL);
+    gtk_text_buffer_create_tag(ctx->buf, "err-tag", "foreground", dk ? "#F87171" : "#DC2626", "weight", PANGO_WEIGHT_BOLD, NULL);
     gtk_container_add(GTK_CONTAINER(sc), ctx->tv);
     gtk_box_pack_start(GTK_BOX(vb), sc, TRUE, TRUE, 0);
 

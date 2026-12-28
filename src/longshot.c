@@ -901,7 +901,8 @@ static void ls_update_label(bool warn_fail) {
 static gboolean ls_preview_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
     (void)d;
     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
-    cairo_set_source_rgb(cr, 0.09, 0.10, 0.14);
+    if (theme_is_dark()) cairo_set_source_rgb(cr, 0.09, 0.10, 0.14);
+    else cairo_set_source_rgb(cr, 0.929, 0.945, 0.973);
     cairo_paint(cr);
     if (!g_ls.st.rgb || g_ls.st.w <= 0 || g_ls.st.h <= 0) return TRUE;
 
@@ -1265,15 +1266,15 @@ void longshot_start(Rect r) {
         g_ls.preview_win = prw;
     }
 
-    /* Dark frosted control HUD strictly outside rect when space allows */
+    /* Frosted control HUD strictly outside rect when space allows */
     GtkWidget *hw = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(hw), "Sholuna 长截图");
-    gtk_window_set_decorated(GTK_WINDOW(hw), FALSE);
+    theme_apply_hud_window(hw);
     gtk_window_set_keep_above(GTK_WINDOW(hw), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(hw), TRUE);
-    gtk_style_context_add_class(gtk_widget_get_style_context(hw), "sholuna-hud");
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(box), "sholuna-hud");
     g_ls.lbl_info = gtk_label_new("等待滚动...");
     GtkWidget *btn_dir = gtk_button_new_with_label("纵向");
     g_ls.btn_auto = gtk_button_new_with_label("自动滚动");
