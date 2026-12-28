@@ -708,21 +708,48 @@ void clipboard_copy_text(const char *text) {
     cb_claim_ownership();
 }
 
+bool clipboard_set_smart_with_bytes(const char *filepath, uint8_t *png_bytes, size_t png_len) {
+    if (!filepath || !*filepath || !png_bytes || png_len == 0) {
+        free(png_bytes);
+        return false;
+    }
+    char *uri = uri_from_path(filepath);
+    if (!uri) { free(png_bytes); return false; }
+    char absbuf[PATH_MAX];
+    const char *ap = realpath(filepath, absbuf) ? absbuf : filepath;
+    cb_state_clear();
+    g_cb.kind = CB_KIND_SMART;
+    g_cb.png_bytes = png_bytes;
+    g_cb.png_len = png_len;
+    g_cb.file_path = strdup(ap);
+    g_cb.file_uri = uri;
+    return cb_claim_ownership();
+}
+
+static bool write_bytes_atomic(const char *path, const uint8_t *bytes, size_t len) {
+    char tmp_path[PATH_MAX + 16];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return false;
+    bool ok = (fwrite(bytes, 1, len, fp) == len && fflush(fp) == 0);
+    if (fclose(fp) != 0) ok = false;
+    if (!ok || rename(tmp_path, path) != 0) { unlink(tmp_path); return false; }
+    return true;
+}
+
 bool clipboard_export_surface(cairo_surface_t *surf, CopyMode mode, bool upscale_2x,
                               char *out_path, size_t out_sz) {
     if (!surf) return false;
     config_ensure_dirs(&g_app.cfg);
 
-    cairo_surface_t *work = NULL;
+    cairo_surface_t *owned_work = NULL;
+    cairo_surface_t *work = surf;
     int dpi = 96;
     if (upscale_2x) {
-        work = surface_upscale_2x_crisp(surf);
+        owned_work = surface_upscale_2x_crisp(surf);
         dpi = 192;
-        if (!work) work = surface_clone_preserve(surf);
-    } else {
-        work = surface_clone_preserve(surf);
+        if (owned_work) work = owned_work;
     }
-    if (!work) return false;
 
     int w = cairo_image_surface_get_width(work);
     int h = cairo_image_surface_get_height(work);
@@ -730,15 +757,29 @@ bool clipboard_export_surface(cairo_surface_t *surf, CopyMode mode, bool upscale
     int64_t fsize = 0;
 
     bool need_file = (mode != COPY_MODE_IMAGE || g_app.cfg.auto_save || (out_path && out_sz > 0));
+    bool need_bytes = (!g_app.headless_mode && mode != COPY_MODE_FILE);
+    uint8_t *png_bytes = NULL;
+    size_t png_len = 0;
+
+    if (need_file || need_bytes) {
+        png_bytes = png_encode_memory(work, g_app.cfg.png_level, dpi, &png_len);
+        if (!png_bytes || png_len == 0) {
+            free(png_bytes);
+            if (owned_work) cairo_surface_destroy(owned_work);
+            sholuna_notify("Sholuna 保存失败", "PNG 内存编码失败");
+            return false;
+        }
+    }
+
     if (need_file) {
         make_screenshot_path(saved, sizeof(saved), g_app.cfg.save_dir, "Sholuna", "png");
-        if (!png_save_surface(work, saved, g_app.cfg.png_level, dpi)) {
-            cairo_surface_destroy(work);
+        if (!write_bytes_atomic(saved, png_bytes, png_len)) {
+            free(png_bytes);
+            if (owned_work) cairo_surface_destroy(owned_work);
             sholuna_notify("Sholuna 保存失败", "无法写入 PNG 文件，请检查保存目录权限");
             return false;
         }
-        struct stat st;
-        if (stat(saved, &st) == 0) fsize = (int64_t)st.st_size;
+        fsize = (int64_t)png_len;
         history_add(saved, w, h, fsize);
         if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", saved);
     }
@@ -746,13 +787,20 @@ bool clipboard_export_surface(cairo_surface_t *surf, CopyMode mode, bool upscale
     bool ok = true;
     if (!g_app.headless_mode) {
         if (mode == COPY_MODE_AUTO) {
-            ok = clipboard_copy_smart(work, saved, g_app.cfg.png_level, dpi);
+            ok = clipboard_set_smart_with_bytes(saved, png_bytes, png_len);
+            png_bytes = NULL;
         } else if (mode == COPY_MODE_FILE) {
             ok = clipboard_copy_file(saved);
         } else {
-            ok = clipboard_copy_image(work, g_app.cfg.png_level, dpi);
+            cb_state_clear();
+            g_cb.kind = CB_KIND_IMAGE;
+            g_cb.png_bytes = png_bytes;
+            g_cb.png_len = png_len;
+            png_bytes = NULL;
+            ok = cb_claim_ownership();
         }
     }
+    free(png_bytes);
 
     if (ok && !g_app.headless_mode) {
         char sz_str[32], msg[256];
@@ -772,7 +820,7 @@ bool clipboard_export_surface(cairo_surface_t *surf, CopyMode mode, bool upscale
         }
     }
 
-    cairo_surface_destroy(work);
+    if (owned_work) cairo_surface_destroy(owned_work);
     return ok;
 }
 

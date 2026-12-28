@@ -697,42 +697,65 @@ bool qr_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz) {
 
     /* Grayscale + integral image for adaptive local thresholding */
     uint8_t *gray = malloc((size_t)w * (size_t)h);
-    uint64_t *integ = calloc((size_t)(w + 1) * (size_t)(h + 1), sizeof(uint64_t));
     uint8_t *bin = malloc((size_t)w * (size_t)h);
-    if (!gray || !integ || !bin) {
-        free(gray); free(integ); free(bin);
-        return false;
-    }
-
-    int iw = w + 1;
-    for (int y = 0; y < h; y++) {
-        const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
-        uint64_t row_sum = 0;
-        for (int x = 0; x < w; x++) {
-            uint32_t px = row[x];
-            uint32_t l = (((px >> 16) & 0xFF) * 77 + ((px >> 8) & 0xFF) * 150 + (px & 0xFF) * 29) >> 8;
-            gray[y * w + x] = (uint8_t)l;
-            row_sum += l;
-            integ[(y + 1) * iw + (x + 1)] = integ[y * iw + (x + 1)] + row_sum;
-        }
-    }
+    if (!gray || !bin) { free(gray); free(bin); return false; }
 
     int rad = (w < h ? w : h) / 10;
     if (rad < 10) rad = 10;
     if (rad > 40) rad = 40;
-    for (int y = 0; y < h; y++) {
-        int y0 = y - rad; if (y0 < 0) y0 = 0;
-        int y1 = y + rad + 1; if (y1 > h) y1 = h;
-        for (int x = 0; x < w; x++) {
-            int x0 = x - rad; if (x0 < 0) x0 = 0;
-            int x1 = x + rad + 1; if (x1 > w) x1 = w;
-            uint64_t sum = integ[y1 * iw + x1] - integ[y0 * iw + x1] -
-                           integ[y1 * iw + x0] + integ[y0 * iw + x0];
-            uint64_t cnt = (uint64_t)(y1 - y0) * (uint64_t)(x1 - x0);
-            uint64_t mean = sum / cnt;
-            /* Dark module if noticeably darker than neighborhood mean */
-            bin[y * w + x] = ((uint64_t)gray[y * w + x] + 8ULL < mean) ? 1 : 0;
+
+    if ((uint64_t)w * (uint64_t)h <= 8000000ULL) {
+        /* Fast path: 32-bit integral image + SIMD row threshold (fits 255*8M < 2^31) */
+        int iw = w + 1;
+        uint32_t *integ = calloc((size_t)iw * (size_t)(h + 1), sizeof(uint32_t));
+        if (!integ) { free(gray); free(bin); return false; }
+        for (int y = 0; y < h; y++) {
+            const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
+            uint8_t *g = gray + (size_t)y * (size_t)w;
+            simd_bgra_to_gray(row, g, w);
+            uint32_t *cur = integ + (size_t)(y + 1) * (size_t)iw;
+            const uint32_t *prev = integ + (size_t)y * (size_t)iw;
+            uint32_t rs = 0;
+            for (int x = 0; x < w; x++) { rs += g[x]; cur[x + 1] = prev[x + 1] + rs; }
         }
+        for (int y = 0; y < h; y++) {
+            int y0 = y - rad; if (y0 < 0) y0 = 0;
+            int y1 = y + rad + 1; if (y1 > h) y1 = h;
+            simd_qr_threshold_row(gray + (size_t)y * (size_t)w,
+                                  integ + (size_t)y0 * (size_t)iw,
+                                  integ + (size_t)y1 * (size_t)iw,
+                                  bin + (size_t)y * (size_t)w, w, rad, y0, y1, 8u);
+        }
+        free(integ);
+    } else {
+        uint64_t *integ = calloc((size_t)(w + 1) * (size_t)(h + 1), sizeof(uint64_t));
+        if (!integ) { free(gray); free(bin); return false; }
+        int iw = w + 1;
+        for (int y = 0; y < h; y++) {
+            const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
+            uint64_t row_sum = 0;
+            for (int x = 0; x < w; x++) {
+                uint32_t px = row[x];
+                uint32_t l = (((px >> 16) & 0xFF) * 77 + ((px >> 8) & 0xFF) * 150 + (px & 0xFF) * 29) >> 8;
+                gray[(size_t)y * (size_t)w + x] = (uint8_t)l;
+                row_sum += l;
+                integ[(y + 1) * iw + (x + 1)] = integ[y * iw + (x + 1)] + row_sum;
+            }
+        }
+        for (int y = 0; y < h; y++) {
+            int y0 = y - rad; if (y0 < 0) y0 = 0;
+            int y1 = y + rad + 1; if (y1 > h) y1 = h;
+            for (int x = 0; x < w; x++) {
+                int x0 = x - rad; if (x0 < 0) x0 = 0;
+                int x1 = x + rad + 1; if (x1 > w) x1 = w;
+                uint64_t sum = integ[y1 * iw + x1] - integ[y0 * iw + x1] -
+                               integ[y1 * iw + x0] + integ[y0 * iw + x0];
+                uint64_t cnt = (uint64_t)(y1 - y0) * (uint64_t)(x1 - x0);
+                bin[(size_t)y * (size_t)w + x] =
+                    ((uint64_t)gray[(size_t)y * (size_t)w + x] + 8ULL) * cnt < sum ? 1 : 0;
+            }
+        }
+        free(integ);
     }
 
     QrImg img = { w, h, bin };
@@ -744,7 +767,6 @@ bool qr_decode_surface(cairo_surface_t *surf, char *out, size_t out_sz) {
     }
 
     free(gray);
-    free(integ);
     free(bin);
     return ok;
 }

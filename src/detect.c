@@ -34,6 +34,27 @@ static inline uint32_t get_px(const uint8_t *data, int stride, int x, int y) {
     return *(const uint32_t *)(data + (size_t)y * (size_t)stride + (size_t)x * 4u);
 }
 
+/* One reusable 5-bit color histogram shared by every pane (no per-pane 900 KB calloc) */
+typedef struct {
+    uint32_t hist_cnt[32768];
+    uint64_t hist_r[32768];
+    uint64_t hist_g[32768];
+    uint64_t hist_b[32768];
+    uint16_t touched[32768];
+    int ntouched;
+} DetectScratch;
+
+static void detect_scratch_reset(DetectScratch *sc) {
+    for (int i = 0; i < sc->ntouched; i++) {
+        int b = (int)sc->touched[i];
+        sc->hist_cnt[b] = 0;
+        sc->hist_r[b] = 0;
+        sc->hist_g[b] = 0;
+        sc->hist_b[b] = 0;
+    }
+    sc->ntouched = 0;
+}
+
 static void push_visual_rect(WinRectList *list, Rect r, Rect clip, Rect win_rect, int z_group) {
     if (!list || list->count >= MAX_WIN_RECTS) return;
     int x1 = r.x < clip.x ? clip.x : r.x;
@@ -115,23 +136,34 @@ static void xy_split_pane(const uint8_t *data, int stride, Rect r, Rect win_rect
         return;
     }
 
-    /* Detect vertical divider columns */
-    for (int lx = 24; lx < w - 24; lx++) {
-        int gx = x0 + lx;
-        int edge_cnt = 0, band_cnt = 0;
+    /* Detect vertical divider columns: row-major accumulation (one sequential pass) */
+    {
+        int *v_edge = calloc((size_t)w, sizeof(int));
+        int *v_band = calloc((size_t)w, sizeof(int));
+        if (!v_edge || !v_band) {
+            free(v_edge); free(v_band);
+            free(vflags); free(hflags);
+            record_pane(leaves, leaf_count, r, z_group);
+            return;
+        }
         for (int gy = y0 + 2; gy < y1 - 2; gy += y_step) {
-            uint32_t pl = get_px(data, stride, gx - 1, gy);
-            uint32_t pr = get_px(data, stride, gx, gy);
-            if (ch_max_diff(pl, pr) >= 10) edge_cnt++;
-            if (gx >= x0 + 3 && gx + 2 < x1) {
-                uint32_t bl = get_px(data, stride, gx - 3, gy);
-                uint32_t br = get_px(data, stride, gx + 2, gy);
-                if (ch_max_diff(bl, br) >= 8) band_cnt++;
+            for (int lx = 24; lx < w - 24; lx++) {
+                int gx = x0 + lx;
+                uint32_t pl = get_px(data, stride, gx - 1, gy);
+                uint32_t pr = get_px(data, stride, gx, gy);
+                if (ch_max_diff(pl, pr) >= 10) v_edge[lx]++;
+                if (gx >= x0 + 3 && gx + 2 < x1) {
+                    uint32_t bl = get_px(data, stride, gx - 3, gy);
+                    uint32_t br = get_px(data, stride, gx + 2, gy);
+                    if (ch_max_diff(bl, br) >= 8) v_band[lx]++;
+                }
             }
         }
-        if (edge_cnt * 100 >= y_samples * 68 || band_cnt * 100 >= y_samples * 75) {
-            vflags[lx] = true;
+        for (int lx = 24; lx < w - 24; lx++) {
+            if (v_edge[lx] * 100 >= y_samples * 68 || v_band[lx] * 100 >= y_samples * 75)
+                vflags[lx] = true;
         }
+        free(v_edge); free(v_band);
     }
 
     /* Detect horizontal divider rows */
@@ -272,29 +304,44 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
         }
     }
 
-    /* Extract straight vertical edge segments (Gx >= 10, len >= 18px) */
-    for (int gx = x0 + 1; gx < x1 && nv < seg_cap; gx++) {
-        int ox = gx >> 1;
-        if (ox >= ow) continue;
-        int run = 0;
+    /* Extract straight vertical edge segments row-major: one sequential cache-friendly pass */
+    {
+        int *v_run = calloc((size_t)w, sizeof(int));
+        int *v_start = calloc((size_t)w, sizeof(int));
+        if (!v_run || !v_start) {
+            free(v_run); free(v_start);
+            free(hsegs); free(vsegs);
+            return;
+        }
         for (int gy = y0; gy <= y1; gy++) {
-            bool is_edge = false;
-            if (gy < y1) {
-                int oy = gy >> 1;
-                if (oy < oh && owner[(size_t)oy * (size_t)ow + (size_t)ox] == z_group) {
-                    is_edge = (ch_max_diff(get_px(data, stride, gx, gy),
-                                           get_px(data, stride, gx - 1, gy)) >= 10);
+            int oy = gy >> 1;
+            bool row_ok = (gy < y1 && oy < oh);
+            const int *orow = row_ok ? owner + (size_t)oy * (size_t)ow : NULL;
+            for (int gx = x0 + 1; gx < x1; gx++) {
+                int lx = gx - x0 - 1;
+                bool is_edge = false;
+                if (row_ok) {
+                    int ox = gx >> 1;
+                    if (ox < ow && orow[ox] == z_group) {
+                        is_edge = (ch_max_diff(get_px(data, stride, gx, gy),
+                                               get_px(data, stride, gx - 1, gy)) >= 10);
+                    }
                 }
-            }
-            if (is_edge) {
-                run++;
-            } else {
-                if (run >= 18 && nv < seg_cap) {
-                    vsegs[nv++] = (VSeg){ gx, gy - run, gy - 1 };
+                if (is_edge) {
+                    if (v_run[lx] == 0) v_start[lx] = gy;
+                    v_run[lx]++;
+                } else if (v_run[lx] > 0) {
+                    if (v_run[lx] >= 18 && nv < seg_cap)
+                        vsegs[nv++] = (VSeg){ gx, v_start[lx], v_start[lx] + v_run[lx] - 1 };
+                    v_run[lx] = 0;
                 }
-                run = 0;
             }
         }
+        for (int lx = 0; lx < w - 1; lx++) {
+            if (v_run[lx] >= 18 && nv < seg_cap)
+                vsegs[nv++] = (VSeg){ x0 + 1 + lx, v_start[lx], v_start[lx] + v_run[lx] - 1 };
+        }
+        free(v_run); free(v_start);
     }
 
     int total = nh + nv;
@@ -322,36 +369,62 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
 
     const int R_MAX = 28;
     const int TOL = 4;
+    /* Spatial buckets over VSeg.x: each HSeg only tests verticals near its two ends */
+    int nb = (w >> 5) + 4;
+    int *vhead = malloc((size_t)nb * sizeof(int));
+    int *vnext = nv > 0 ? malloc((size_t)nv * sizeof(int)) : NULL;
+    if (!vhead || (nv > 0 && !vnext)) { free(vhead); free(vnext); vhead = NULL; vnext = NULL; }
+    if (vhead && (nv == 0 || vnext)) {
+    for (int b = 0; b < nb; b++) vhead[b] = -1;
+    for (int vi = 0; vi < nv; vi++) {
+        int b = (vsegs[vi].x - x0) >> 5;
+        if (b < 0) b = 0;
+        if (b >= nb) b = nb - 1;
+        vnext[vi] = vhead[b];
+        vhead[b] = vi;
+    }
     for (int hi = 0; hi < nh; hi++) {
         HSeg hs = hsegs[hi];
-        for (int vi = 0; vi < nv; vi++) {
-            VSeg vs = vsegs[vi];
-            /* Quick bbox reject */
-            if (vs.x < hs.x0 - R_MAX || vs.x > hs.x1 + R_MAX) continue;
-            if (hs.y < vs.y0 - R_MAX || hs.y > vs.y1 + R_MAX) continue;
+        int blo = (hs.x0 - R_MAX - x0) >> 5;
+        int bmid = (hs.x0 + TOL - x0) >> 5;    /* last bucket that can hold a left corner */
+        int bstart = (hs.x1 - TOL - x0) >> 5;  /* first bucket that can hold a right corner */
+        int bhi = (hs.x1 + R_MAX - x0) >> 5;
+        if (blo < 0) blo = 0;
+        if (bhi >= nb) bhi = nb - 1;
+        for (int b = blo; b <= bhi; b++) {
+            if (b > bmid && b < bstart) continue;
+            for (int vi = vhead[b]; vi >= 0; vi = vnext[vi]) {
+                VSeg vs = vsegs[vi];
+                /* Quick bbox reject */
+                if (vs.x < hs.x0 - R_MAX || vs.x > hs.x1 + R_MAX) continue;
+                if (hs.y < vs.y0 - R_MAX || hs.y > vs.y1 + R_MAX) continue;
 
-            int dy_top = vs.y0 - hs.y;   /* >= -TOL && <= R_MAX means H is top border above V */
-            int dy_bot = hs.y - vs.y1;   /* >= -TOL && <= R_MAX means H is bottom border below V */
-            int dx_left = hs.x0 - vs.x;  /* >= -TOL && <= R_MAX means V is left border left of H */
-            int dx_right = vs.x - hs.x1; /* >= -TOL && <= R_MAX means V is right border right of H */
+                int dy_top = vs.y0 - hs.y;   /* >= -TOL && <= R_MAX: H is top border above V */
+                int dy_bot = hs.y - vs.y1;   /* >= -TOL && <= R_MAX: H is bottom border below V */
+                int dx_left = hs.x0 - vs.x;  /* >= -TOL && <= R_MAX: V is left border of H */
+                int dx_right = vs.x - hs.x1; /* >= -TOL && <= R_MAX: V is right border of H */
 
-            bool top_ok = (dy_top >= -TOL && dy_top <= R_MAX);
-            bool bot_ok = (dy_bot >= -TOL && dy_bot <= R_MAX);
-            bool left_ok = (dx_left >= -TOL && dx_left <= R_MAX);
-            bool right_ok = (dx_right >= -TOL && dx_right <= R_MAX);
+                bool top_ok = (dy_top >= -TOL && dy_top <= R_MAX);
+                bool bot_ok = (dy_bot >= -TOL && dy_bot <= R_MAX);
+                bool left_ok = (dx_left >= -TOL && dx_left <= R_MAX);
+                bool right_ok = (dx_right >= -TOL && dx_right <= R_MAX);
 
-            bool corner = (top_ok && left_ok) || (top_ok && right_ok) ||
-                          (bot_ok && left_ok) || (bot_ok && right_ok);
-            if (!corner) continue;
+                bool corner = (top_ok && left_ok) || (top_ok && right_ok) ||
+                              (bot_ok && left_ok) || (bot_ok && right_ok);
+                if (!corner) continue;
 
-            /* Verify matching rounded-corner arc symmetry when radius > 5px */
-            int dx = left_ok ? dx_left : dx_right;
-            int dy = top_ok ? dy_top : dy_bot;
-            if (dx > 5 && dy > 5 && abs(dx - dy) > 10) continue;
+                /* Verify matching rounded-corner arc symmetry when radius > 5px */
+                int dx = left_ok ? dx_left : dx_right;
+                int dy = top_ok ? dy_top : dy_bot;
+                if (dx > 5 && dy > 5 && abs(dx - dy) > 10) continue;
 
-            uf_union(par, hi, nh + vi);
+                uf_union(par, hi, nh + vi);
+            }
         }
     }
+    }
+    free(vhead);
+    free(vnext);
 
     for (int hi = 0; hi < nh; hi++) {
         int r = uf_find(par, hi);
@@ -390,7 +463,8 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
 /* Pass C: Local-background-contrast filled element detector (2x downsampled + 1:1 edge snap) */
 static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect pane, Rect win_rect,
                                            int z_group, WinRectList *list, const int *owner,
-                                           int ow, int oh) {
+                                           int ow, int oh, DetectScratch *sc) {
+    if (!sc) return;
     int x0 = pane.x + 2, y0 = pane.y + 2;
     int x1 = pane.x + pane.w - 2, y1 = pane.y + pane.h - 2;
     int hw = (x1 - x0) / 2, hh = (y1 - y0) / 2;
@@ -398,17 +472,17 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
     size_t hn = (size_t)hw * (size_t)hh;
     if (hn > (size_t)960 * 540) return;
 
-    int *hist_cnt = calloc(32768, sizeof(int));
-    uint64_t *hist_r = calloc(32768, sizeof(uint64_t));
-    uint64_t *hist_g = calloc(32768, sizeof(uint64_t));
-    uint64_t *hist_b = calloc(32768, sizeof(uint64_t));
+    if (sc->ntouched != 0) detect_scratch_reset(sc);
+    uint32_t *hist_cnt = sc->hist_cnt;
+    uint64_t *hist_r = sc->hist_r;
+    uint64_t *hist_g = sc->hist_g;
+    uint64_t *hist_b = sc->hist_b;
     uint8_t *raw = calloc(hn, 1);
     uint8_t *fg = calloc(hn, 1);
     uint8_t *vis = calloc(hn, 1);
     int *qx = malloc(hn * sizeof(int));
     int *qy = malloc(hn * sizeof(int));
-    if (!hist_cnt || !hist_r || !hist_g || !hist_b || !raw || !fg || !vis || !qx || !qy) {
-        free(hist_cnt); free(hist_r); free(hist_g); free(hist_b);
+    if (!raw || !fg || !vis || !qx || !qy) {
         free(raw); free(fg); free(vis); free(qx); free(qy);
         return;
     }
@@ -427,15 +501,17 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
             int g = (int)((px >> 8) & 0xFFu);
             int b = (int)(px & 0xFFu);
             int bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+            if (hist_cnt[bin] == 0 && sc->ntouched < 32768)
+                sc->touched[sc->ntouched++] = (uint16_t)bin;
             hist_cnt[bin]++;
             hist_r[bin] += (uint64_t)r;
             hist_g[bin] += (uint64_t)g;
             hist_b[bin] += (uint64_t)b;
-            if (hist_cnt[bin] > best_cnt) { best_cnt = hist_cnt[bin]; best_bin = bin; }
+            if ((int)hist_cnt[bin] > best_cnt) { best_cnt = (int)hist_cnt[bin]; best_bin = bin; }
         }
     }
     if (best_cnt == 0) {
-        free(hist_cnt); free(hist_r); free(hist_g); free(hist_b);
+        detect_scratch_reset(sc);
         free(raw); free(fg); free(vis); free(qx); free(qy);
         return;
     }
@@ -443,7 +519,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
     int bgr = (int)(hist_r[best_bin] / (uint64_t)best_cnt);
     int bgg = (int)(hist_g[best_bin] / (uint64_t)best_cnt);
     int bgb = (int)(hist_b[best_bin] / (uint64_t)best_cnt);
-    free(hist_cnt); free(hist_r); free(hist_g); free(hist_b);
+    detect_scratch_reset(sc);
 
     for (int hy = 0; hy < hh; hy++) {
         int gy = y0 + hy * 2;
@@ -737,11 +813,12 @@ int detect_atspi_regions(WinRectList *list) {
     static bool s_ok = false;
     if (!s_inited) {
         s_inited = true;
-        s_ok = (atspi_init() == 0 || atspi_init() == 1);
+        int rc = atspi_init();
+        s_ok = (rc == 0 || rc == 1);
     }
     if (!s_ok) return 0;
     AtspiAccessible *desk = atspi_get_desktop(0);
-    if (!desk) return 0;
+    if (!desk) { s_ok = false; return 0; }
     AtspiCtx ctx = { list, g_get_monotonic_time() + 8000, 0, 0 };
     GError *err = NULL;
     gint apps = atspi_accessible_get_child_count(desk, &err);
@@ -757,6 +834,7 @@ int detect_atspi_regions(WinRectList *list) {
         }
     } else {
         g_error_free(err);
+        s_ok = false;  /* Permanent disable when AT-SPI is broken */
     }
     g_object_unref(desk);
     return ctx.added;
@@ -797,6 +875,8 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
     int ow = (sw + 1) / 2, oh = (sh + 1) / 2;
     int *owner = malloc((size_t)ow * (size_t)oh * sizeof(int));
     if (!owner) return;
+    DetectScratch *sc = calloc(1, sizeof(DetectScratch));
+    if (!sc) { free(owner); return; }
     for (size_t i = 0; i < (size_t)ow * (size_t)oh; i++) owner[i] = -1;
 
     int vis_count[MAX_TOP_WINS] = {0};
@@ -835,11 +915,12 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
             detect_edge_boxes_in_pane(data, stride, leaves[p].rect, wr, tops[t].z_group,
                                       list, owner, ow, oh);
             detect_filled_elements_in_pane(data, stride, leaves[p].rect, wr, tops[t].z_group,
-                                           list, owner, ow, oh);
+                                           list, owner, ow, oh, sc);
             detect_toolbar_icons_in_strip(data, stride, leaves[p].rect, wr, tops[t].z_group, list);
         }
     }
 
     free(owner);
+    free(sc);
     detect_atspi_regions(list);
 }

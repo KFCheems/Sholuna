@@ -176,10 +176,57 @@ typedef struct {
     double anim_hp_x, anim_hp_w, anim_hp_a;
     double anim_mag_x, anim_mag_y;
     bool anim_mag_init;
+
+    /* Pre-darkened backdrop (one SOURCE blit instead of full-screen alpha blend) */
+    cairo_surface_t *bg_dim;
+    bool bg_dim_dark;
+
+    /* Committed-annotation layer cache inside the current selection */
+    cairo_surface_t *annot_cache;
+    Rect annot_cache_sel;
+    int annot_cache_skip;
+    uint64_t annot_ver, annot_cache_ver;
+    cairo_surface_t *annot_cache_bg;
+
+    /* Async generation guards */
+    uint64_t overlay_gen;
+    uint64_t qr_req_gen;
 } OverlayState;
 
 static OverlayState g_ov;
 static Rect g_last_sel = {0};
+static uint64_t g_ov_gen_seq = 0;
+static uint64_t g_qr_gen_seq = 0;
+
+/* Cached static Pango font descriptors — avoids parsing strings every frame */
+enum {
+    OVF_MONO_B85 = 0,
+    OVF_SANS_75,
+    OVF_SANS_9,
+    OVF_SANS_B85,
+    OVF_MONO_8,
+    OVF_MONO_B9,
+    OVF_SANS_85,
+    OVF_SANS_10,
+    OVF_COUNT
+};
+static PangoFontDescription *ov_font(int id) {
+    static const char *const SPEC[OVF_COUNT] = {
+        "Noto Sans Mono CJK SC Bold 8.5",
+        "Noto Sans CJK SC 7.5",
+        "Noto Sans CJK SC 9",
+        "Noto Sans CJK SC Bold 8.5",
+        "Noto Sans Mono CJK SC 8",
+        "Noto Sans Mono CJK SC Bold 9",
+        "Noto Sans CJK SC 8.5",
+        "Noto Sans CJK SC 10",
+    };
+    static PangoFontDescription *cache[OVF_COUNT] = {0};
+    if (id < 0 || id >= OVF_COUNT) id = OVF_SANS_9;
+    if (!cache[id]) cache[id] = pango_font_description_from_string(SPEC[id]);
+    /* Copy: callers still free their handle, so no call-site ownership change */
+    return pango_font_description_copy(cache[id]);
+}
 
 static const Color PALETTE[9] = {
     {0.93, 0.24, 0.24, 1.0},
@@ -377,12 +424,57 @@ static void format_color(int r, int g, int b, ColorFormat fmt, char *buf, size_t
     }
 }
 
-static void run_qr_check(void) {
+static void overlay_rebuild_bg_dim(void);
+static void update_hover_region(int mx, int my, bool preserve_level);
+
+/* ---- Async pixel UI detection (overlay shows instantly, rects refine later) ---- */
+typedef struct {
+    cairo_surface_t *surf;
+    WinRectList *list;
+    uint64_t gen;
+} DetectJob;
+
+static gboolean on_detect_done_idle(gpointer data) {
+    DetectJob *job = (DetectJob *)data;
+    if (g_app.overlay_active && job->gen == g_ov.overlay_gen) {
+        g_ov.win_rects = *job->list;
+        if (!g_ov.has_sel && g_ov.area) update_hover_region(g_ov.mx, g_ov.my, false);
+        if (g_ov.area) gtk_widget_queue_draw(g_ov.area);
+    }
+    if (job->surf) cairo_surface_destroy(job->surf);
+    free(job->list);
+    free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer detect_worker(gpointer data) {
+    DetectJob *job = (DetectJob *)data;
+    if (job->surf && job->list) detect_ui_regions_on_surface(job->surf, job->list);
+    g_idle_add(on_detect_done_idle, job);
+    return NULL;
+}
+
+static void overlay_spawn_detect(void) {
+    if (!g_ov.bg) return;
+    DetectJob *dj = calloc(1, sizeof(*dj));
+    if (!dj) return;
+    dj->surf = cairo_surface_reference(g_ov.bg);
+    dj->list = malloc(sizeof(WinRectList));
+    if (!dj->list) { cairo_surface_destroy(dj->surf); free(dj); return; }
+    *dj->list = g_ov.win_rects;
+    dj->gen = g_ov.overlay_gen;
+    GThread *th = g_thread_try_new("sholuna-detect", detect_worker, dj, NULL);
+    if (th) g_thread_unref(th);
+    else { cairo_surface_destroy(dj->surf); free(dj->list); free(dj); }
+}
+
+/* Synchronous scan: only for explicit user actions that need the answer now */
+static void run_qr_check_sync(void) {
     g_ov.qr_found = false;
     g_ov.qr_is_barcode = false;
     g_ov.qr_text[0] = '\0';
     g_ov.qr_is_url = false;
-    if (!g_ov.has_sel || g_ov.sel.w < 32 || g_ov.sel.h < 24) return;
+    if (!g_ov.has_sel || g_ov.sel.w < 32 || g_ov.sel.h < 24 || !g_ov.bg) return;
     cairo_surface_t *crop = surface_crop(g_ov.bg, g_ov.sel);
     if (!crop) return;
     if (code_decode_surface(crop, g_ov.qr_text, sizeof(g_ov.qr_text), &g_ov.qr_is_barcode)) {
@@ -392,6 +484,68 @@ static void run_qr_check(void) {
                            strncmp(g_ov.qr_text, "https://", 8) == 0));
     }
     cairo_surface_destroy(crop);
+}
+
+typedef struct {
+    cairo_surface_t *surf;
+    Rect sel;
+    uint64_t gen;
+    bool found;
+    bool is_barcode;
+    char text[1024];
+} QrJob;
+
+static gboolean on_qr_done_idle(gpointer data) {
+    QrJob *job = (QrJob *)data;
+    if (g_app.overlay_active && job->gen == g_ov.qr_req_gen && g_ov.has_sel) {
+        if (job->found) {
+            snprintf(g_ov.qr_text, sizeof(g_ov.qr_text), "%s", job->text);
+            g_ov.qr_found = true;
+            g_ov.qr_is_barcode = job->is_barcode;
+            g_ov.qr_is_url = (!job->is_barcode &&
+                              (strncmp(job->text, "http://", 7) == 0 ||
+                               strncmp(job->text, "https://", 8) == 0));
+            if (g_ov.area) gtk_widget_queue_draw(g_ov.area);
+        } else {
+            g_ov.qr_found = false;
+            g_ov.qr_is_url = false;
+        }
+    }
+    free(job);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer qr_worker(gpointer data) {
+    QrJob *job = (QrJob *)data;
+    if (job->surf) {
+        cairo_surface_t *crop = surface_crop(job->surf, job->sel);
+        if (crop) {
+            job->found = code_decode_surface(crop, job->text, sizeof(job->text), &job->is_barcode);
+            cairo_surface_destroy(crop);
+        }
+        cairo_surface_destroy(job->surf);
+        job->surf = NULL;
+    }
+    g_idle_add(on_qr_done_idle, job);
+    return NULL;
+}
+
+/* Async scan: never blocks the overlay thread while dragging a selection */
+static void run_qr_check(void) {
+    g_ov.qr_req_gen = ++g_qr_gen_seq;
+    g_ov.qr_found = false;
+    g_ov.qr_is_barcode = false;
+    g_ov.qr_text[0] = '\0';
+    g_ov.qr_is_url = false;
+    if (!g_ov.has_sel || g_ov.sel.w < 32 || g_ov.sel.h < 24 || !g_ov.bg) return;
+    QrJob *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->surf = cairo_surface_reference(g_ov.bg);
+    job->sel = g_ov.sel;
+    job->gen = g_ov.qr_req_gen;
+    GThread *th = g_thread_try_new("sholuna-qr", qr_worker, job, NULL);
+    if (!th) { cairo_surface_destroy(job->surf); free(job); return; }
+    g_thread_unref(th);
 }
 
 static void switch_snapshot(int delta) {
@@ -406,6 +560,8 @@ static void switch_snapshot(int delta) {
     if (g_ov.bg) cairo_surface_destroy(g_ov.bg);
     g_ov.bg = ns;
     g_ov.snap_idx = next;
+    cairo_surface_flush(g_ov.bg);
+    overlay_rebuild_bg_dim();
     if (g_ov.has_sel) run_qr_check();
     gtk_widget_queue_draw(g_ov.area);
 }
@@ -747,6 +903,9 @@ static void overlay_ensure_anim(void) {
 static void close_overlay(void) {
     if (!g_app.overlay_active) return;
     g_app.overlay_active = false;
+    /* Invalidate any in-flight async detect/QR worker results */
+    g_ov.overlay_gen = ++g_ov_gen_seq;
+    g_ov.qr_req_gen = ++g_qr_gen_seq;
     g_ov.text_active = false;
     g_ov.editing_text_idx = -1;
     if (g_ov.anim_timer_id) { g_source_remove(g_ov.anim_timer_id); g_ov.anim_timer_id = 0; }
@@ -769,6 +928,10 @@ static void close_overlay(void) {
     annot_clear(&g_ov.annots);
     free(g_ov.lasso_pts); g_ov.lasso_pts = NULL; g_ov.lasso_count = 0; g_ov.lasso_cap = 0;
     if (g_ov.bg) { cairo_surface_destroy(g_ov.bg); g_ov.bg = NULL; }
+    if (g_ov.bg_dim) { cairo_surface_destroy(g_ov.bg_dim); g_ov.bg_dim = NULL; }
+    if (g_ov.annot_cache) { cairo_surface_destroy(g_ov.annot_cache); g_ov.annot_cache = NULL; }
+    g_ov.annot_cache_bg = NULL;
+    g_ov.annot_cache_ver = 0;
     malloc_trim(0);
 }
 
@@ -1179,7 +1342,7 @@ static void run_ai_smart_redact(void) {
 }
 
 static void finish_qr_action(void) {
-    run_qr_check();
+    run_qr_check_sync();
     if (g_ov.qr_found) {
         clipboard_copy_text(g_ov.qr_text);
         sholuna_notify("Sholuna 二维码已复制", g_ov.qr_text);
@@ -1444,7 +1607,7 @@ static void draw_magnifier(cairo_t *cr) {
     cairo_set_line_width(cr, 0.9); cairo_stroke(cr);
 
     PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 8.5");
+    PangoFontDescription *fd = ov_font(OVF_MONO_B85);
     pango_layout_set_font_description(layout, fd);
     if (dk) cairo_set_source_rgb(cr, 0.97, 0.98, 1.0);
     else cairo_set_source_rgb(cr, 0.06, 0.09, 0.16);
@@ -1453,7 +1616,7 @@ static void draw_magnifier(cairo_t *cr) {
     else cairo_set_source_rgba(cr, 0.28, 0.33, 0.41, 0.95);
     pango_layout_set_text(layout, posstr, -1); cairo_move_to(cr, lx + 6, ly + box + 24); pango_cairo_show_layout(cr, layout);
     pango_font_description_free(fd);
-    PangoFontDescription *fd2 = pango_font_description_from_string("Noto Sans CJK SC 7.5");
+    PangoFontDescription *fd2 = ov_font(OVF_SANS_75);
     pango_layout_set_font_description(layout, fd2);
     if (dk) cairo_set_source_rgba(cr, 0.55, 0.60, 0.68, 0.92);
     else cairo_set_source_rgba(cr, 0.39, 0.45, 0.55, 0.95);
@@ -1471,7 +1634,7 @@ static void draw_qr_banner(cairo_t *cr) {
              strlen(g_ov.qr_text) > 56 ? "…" : "");
 
     PangoLayout *lo = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 9");
+    PangoFontDescription *fd = ov_font(OVF_SANS_9);
     pango_layout_set_font_description(lo, fd);
     pango_layout_set_text(lo, short_txt, -1);
     int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
@@ -1578,9 +1741,9 @@ static void draw_more_popover(cairo_t *cr) {
     cairo_set_line_width(cr, 1.0); cairo_stroke(cr);
 
     PangoLayout *lo = pango_cairo_create_layout(cr);
-    PangoFontDescription *hfd = pango_font_description_from_string("Noto Sans CJK SC Bold 8.5");
-    PangoFontDescription *lfd = pango_font_description_from_string("Noto Sans CJK SC 9");
-    PangoFontDescription *kfd = pango_font_description_from_string("Noto Sans Mono CJK SC 8");
+    PangoFontDescription *hfd = ov_font(OVF_SANS_B85);
+    PangoFontDescription *lfd = ov_font(OVF_SANS_9);
+    PangoFontDescription *kfd = ov_font(OVF_MONO_8);
 
     int cy = py + pad;
     for (int grp = 0; grp <= 1; grp++) {
@@ -1713,7 +1876,7 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
         TbBtn *hb = &g_ov.tb.btns[g_ov.tb.hover_idx];
         if (hb->tooltip) {
             PangoLayout *lo = pango_cairo_create_layout(cr);
-            PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 9");
+            PangoFontDescription *fd = ov_font(OVF_SANS_9);
             pango_layout_set_font_description(lo, fd);
             pango_layout_set_text(lo, hb->tooltip, -1);
             int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
@@ -1786,7 +1949,7 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
         int dx = g_ov.sb.x + 20, cy = g_ov.sb.y + g_ov.sb.h / 2;
         if (st == TOOL_TEXT) {
             PangoLayout *lo = pango_cairo_create_layout(cr);
-            PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 9");
+            PangoFontDescription *fd = ov_font(OVF_MONO_B9);
             pango_layout_set_font_description(lo, fd);
             round_rect_path(cr, g_ov.sb.x + 8, cy - 11, 20, 22, 8);
             if (dk) cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
@@ -1868,7 +2031,7 @@ static void draw_toolbar_and_subbar(cairo_t *cr) {
         /* Contextual Pro style pills in extended subbar */
         int ex = g_ov.sb.x + 332;
         PangoLayout *slo = pango_cairo_create_layout(cr);
-        PangoFontDescription *sfd = pango_font_description_from_string("Noto Sans CJK SC 8.5");
+        PangoFontDescription *sfd = ov_font(OVF_SANS_85);
         pango_layout_set_font_description(slo, sfd);
         if (st == TOOL_LINE || st == TOOL_ARROW || st == TOOL_POLYLINE || st == TOOL_CURVE_ARROW) {
             bool dashed = (g_ov.style_flags & ANNOT_STYLE_DASHED) != 0;
@@ -1980,7 +2143,7 @@ static int ruler_gcd(int a, int b) {
 
 static void draw_ruler_pill(cairo_t *cr, double x, double y, const char *txt, double r, double g, double b) {
     PangoLayout *lo = pango_cairo_create_layout(cr);
-    PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 9");
+    PangoFontDescription *fd = ov_font(OVF_MONO_B9);
     pango_layout_set_font_description(lo, fd);
     pango_layout_set_text(lo, txt, -1);
     int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
@@ -2072,50 +2235,200 @@ static void draw_pixel_ruler(cairo_t *cr) {
     cairo_restore(cr);
 }
 
+/* ---- Cached backdrop & committed-annotation layer (zero-stall redraws) ---- */
+static void overlay_rebuild_bg_dim(void) {
+    if (g_ov.bg_dim) { cairo_surface_destroy(g_ov.bg_dim); g_ov.bg_dim = NULL; }
+    if (!g_ov.bg) return;
+    cairo_surface_flush(g_ov.bg);
+    int sw = cairo_image_surface_get_width(g_ov.bg);
+    int sh = cairo_image_surface_get_height(g_ov.bg);
+    if (sw <= 0 || sh <= 0) return;
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_RGB24, sw, sh);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(s); return; }
+    cairo_surface_flush(s);
+    bool dk = theme_is_dark();
+    simd_darken_rgb24(cairo_image_surface_get_data(g_ov.bg), cairo_image_surface_get_data(s),
+                      sw, sh, cairo_image_surface_get_stride(g_ov.bg),
+                      cairo_image_surface_get_stride(s), 15, 23, 41, dk ? 115 : 77);
+    cairo_surface_mark_dirty(s);
+    g_ov.bg_dim = s;
+    g_ov.bg_dim_dark = dk;
+}
+
+/* Fast FNV-1a fingerprint of the committed annotation list (auto-invalidates cache) */
+static uint64_t overlay_annot_fingerprint(void) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+#define OV_FNV(v) do { h ^= (uint64_t)(v); h *= 0x100000001b3ULL; } while (0)
+    OV_FNV(g_ov.annots.count);
+    for (int i = 0; i < g_ov.annots.count; i++) {
+        const Annotation *a = &g_ov.annots.items[i];
+        OV_FNV(a->type);
+        OV_FNV((int64_t)(a->x1 * 8.0));
+        OV_FNV((int64_t)(a->y1 * 8.0));
+        OV_FNV((int64_t)(a->x2 * 8.0));
+        OV_FNV((int64_t)(a->y2 * 8.0));
+        OV_FNV((int64_t)(a->thickness * 8.0));
+        OV_FNV(a->strength);
+        OV_FNV(a->filled);
+        OV_FNV(a->style_flags);
+        OV_FNV(a->font_size);
+        OV_FNV((int64_t)(a->color.r * 255.0));
+        OV_FNV((int64_t)(a->color.g * 255.0));
+        OV_FNV((int64_t)(a->color.b * 255.0));
+        OV_FNV((int64_t)(a->target_x * 4.0));
+        OV_FNV((int64_t)(a->target_y * 4.0));
+        OV_FNV((int64_t)(a->zoom * 8.0));
+        OV_FNV(a->pt_count);
+        if (a->pts && a->pt_count > 0) {
+            int n = a->pt_count;
+            int idx[6] = { 0, 1, n / 2, n / 2 + 1, n - 2, n - 1 };
+            for (int k = 0; k < 6; k++) {
+                int j = idx[k];
+                if (j < 0 || j >= n) continue;
+                OV_FNV((int64_t)(a->pts[j].x * 4.0));
+                OV_FNV((int64_t)(a->pts[j].y * 4.0));
+            }
+        }
+        OV_FNV((int64_t)(a->ctrl_x * 4.0));
+        OV_FNV((int64_t)(a->ctrl_y * 4.0));
+        OV_FNV((int64_t)(a->bg_color.r * 255.0));
+        OV_FNV(a->number);
+        if (a->text) {
+            for (const unsigned char *tp = (const unsigned char *)a->text; *tp; tp++) OV_FNV(*tp);
+        }
+    }
+#undef OV_FNV
+    return h;
+}
+
+static void overlay_build_shape_path(cairo_t *cr, double ax, double ay, double aw, double ah) {
+    if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_ROUND_RECT) {
+        round_rect_path(cr, ax, ay, aw, ah,
+                        g_app.cfg.beautify_radius > 0 ? g_app.cfg.beautify_radius : 18);
+    } else if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_ELLIPSE) {
+        cairo_save(cr);
+        cairo_translate(cr, ax + aw * 0.5, ay + ah * 0.5);
+        cairo_scale(cr, aw * 0.5, ah * 0.5);
+        cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI);
+        cairo_restore(cr);
+    } else if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_FREEHAND && g_ov.lasso_count >= 3) {
+        cairo_move_to(cr, g_ov.lasso_pts[0].x, g_ov.lasso_pts[0].y);
+        for (int i = 1; i < g_ov.lasso_count; i++)
+            cairo_line_to(cr, g_ov.lasso_pts[i].x, g_ov.lasso_pts[i].y);
+        cairo_close_path(cr);
+    } else if (!g_ov.has_sel) {
+        round_rect_path(cr, ax, ay, aw, ah, 8);
+    } else {
+        cairo_rectangle(cr, ax, ay, aw, ah);
+    }
+}
+
+/* Rebuild the committed-annotation layer only when selection/annotations change */
+static void overlay_ensure_annot_cache(void) {
+    if (!g_ov.bg || !g_ov.has_sel) return;
+    if (g_ov.sel.w < 2 || g_ov.sel.h < 2) return;
+    uint64_t fp = overlay_annot_fingerprint();
+    if (g_ov.annot_cache &&
+        g_ov.annot_cache_ver == fp &&
+        g_ov.annot_cache_bg == g_ov.bg &&
+        g_ov.annot_cache_skip == g_ov.editing_text_idx &&
+        memcmp(&g_ov.annot_cache_sel, &g_ov.sel, sizeof(Rect)) == 0) {
+        return;
+    }
+    if (g_ov.annot_cache) { cairo_surface_destroy(g_ov.annot_cache); g_ov.annot_cache = NULL; }
+    cairo_surface_t *s = cairo_image_surface_create(CAIRO_FORMAT_RGB24, g_ov.sel.w, g_ov.sel.h);
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(s); return; }
+    cairo_t *cr = cairo_create(s);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, g_ov.bg, -(double)g_ov.sel.x, -(double)g_ov.sel.y);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    double ox = g_ov.sel.x, oy = g_ov.sel.y;
+    int spots = 0;
+    for (int i = 0; i < g_ov.annots.count; i++)
+        if (g_ov.annots.items[i].type == TOOL_SPOTLIGHT) spots++;
+    if (spots > 0) {
+        cairo_save(cr);
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.58);
+        cairo_rectangle(cr, 0, 0, g_ov.sel.w, g_ov.sel.h);
+        for (int i = 0; i < g_ov.annots.count; i++) {
+            const Annotation *a = &g_ov.annots.items[i];
+            if (a->type != TOOL_SPOTLIGHT) continue;
+            double rx = fmin(a->x1, a->x2) - ox, ry = fmin(a->y1, a->y2) - oy;
+            double rw = fabs(a->x2 - a->x1), rh = fabs(a->y2 - a->y1);
+            if (rw >= 2.0 && rh >= 2.0) cairo_rectangle(cr, rx, ry, rw, rh);
+        }
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
+    for (int i = 0; i < g_ov.annots.count; i++) {
+        if (i == g_ov.editing_text_idx) continue;
+        annot_render_item(cr, g_ov.bg, &g_ov.annots.items[i], ox, oy);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(s);
+
+    g_ov.annot_cache = s;
+    g_ov.annot_cache_sel = g_ov.sel;
+    g_ov.annot_cache_skip = g_ov.editing_text_idx;
+    g_ov.annot_cache_ver = fp;
+    g_ov.annot_cache_bg = g_ov.bg;
+}
+
 static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
     (void)w; (void)data;
     if (!g_ov.bg) return FALSE;
     int sw = g_ov.screen_bounds.w, sh = g_ov.screen_bounds.h;
 
-    cairo_set_source_surface(cr, g_ov.bg, 0, 0);
-    cairo_paint(cr);
-
     bool dk = theme_is_dark();
+    if (!g_ov.bg_dim || g_ov.bg_dim_dark != dk) overlay_rebuild_bg_dim();
+
     Rect active = g_ov.has_sel ? g_ov.sel : g_ov.hover_win;
     double ax = (!g_ov.has_sel && g_ov.anim_hover_init) ? g_ov.anim_hx : (double)active.x;
     double ay = (!g_ov.has_sel && g_ov.anim_hover_init) ? g_ov.anim_hy : (double)active.y;
     double aw = (!g_ov.has_sel && g_ov.anim_hover_init) ? g_ov.anim_hw : (double)active.w;
     double ah = (!g_ov.has_sel && g_ov.anim_hover_init) ? g_ov.anim_hh : (double)active.h;
     bool has_box = (active.w >= 2 && active.h >= 2 && g_ov.mode != OVERLAY_COLOR);
-    if (has_box) {
+
+    if (has_box && g_ov.bg_dim) {
+        /* Single SOURCE blit of the pre-darkened backdrop: zero full-screen alpha blend */
+        cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+        cairo_set_source_surface(cr, g_ov.bg_dim, 0, 0);
+        cairo_paint(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
         cairo_save(cr);
-        cairo_set_source_rgba(cr, 0.06, 0.09, 0.16, dk ? 0.45 : 0.30);
-        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-        cairo_rectangle(cr, 0, 0, sw, sh);
-        if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_ROUND_RECT) {
-            round_rect_path(cr, ax, ay, aw, ah,
-                            g_app.cfg.beautify_radius > 0 ? g_app.cfg.beautify_radius : 18);
-        } else if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_ELLIPSE) {
-            cairo_save(cr);
-            cairo_translate(cr, ax + aw * 0.5, ay + ah * 0.5);
-            cairo_scale(cr, aw * 0.5, ah * 0.5);
-            cairo_arc(cr, 0, 0, 1.0, 0, 2.0 * M_PI);
-            cairo_restore(cr);
-        } else if (g_ov.has_sel && g_ov.sel_shape == SEL_SHAPE_FREEHAND && g_ov.lasso_count >= 3) {
-            cairo_move_to(cr, g_ov.lasso_pts[0].x, g_ov.lasso_pts[0].y);
-            for (int i = 1; i < g_ov.lasso_count; i++) cairo_line_to(cr, g_ov.lasso_pts[i].x, g_ov.lasso_pts[i].y);
-            cairo_close_path(cr);
-        } else if (!g_ov.has_sel) {
-            round_rect_path(cr, ax, ay, aw, ah, 8);
+        overlay_build_shape_path(cr, ax, ay, aw, ah);
+        cairo_clip(cr);
+        if (g_ov.has_sel) {
+            overlay_ensure_annot_cache();
+            if (g_ov.annot_cache) {
+                cairo_set_source_surface(cr, g_ov.annot_cache, g_ov.sel.x, g_ov.sel.y);
+                cairo_paint(cr);
+            } else {
+                cairo_set_source_surface(cr, g_ov.bg, 0, 0);
+                cairo_paint(cr);
+            }
+            if (g_ov.has_draft) annot_render_item(cr, g_ov.bg, &g_ov.draft, 0, 0);
+            if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count &&
+                g_ov.sel_annot_idx != g_ov.editing_text_idx) {
+                annot_render_selection(cr, &g_ov.annots.items[g_ov.sel_annot_idx], 0, 0);
+            }
         } else {
-            cairo_rectangle(cr, ax, ay, aw, ah);
+            cairo_set_source_surface(cr, g_ov.bg, 0, 0);
+            cairo_paint(cr);
         }
-        cairo_fill(cr);
         cairo_restore(cr);
-    } else if (g_ov.mode != OVERLAY_COLOR) {
-        cairo_set_source_rgba(cr, 0.06, 0.09, 0.16, dk ? 0.25 : 0.18);
-        cairo_rectangle(cr, 0, 0, sw, sh);
-        cairo_fill(cr);
+    } else {
+        cairo_set_source_surface(cr, g_ov.bg, 0, 0);
+        cairo_paint(cr);
+        if (g_ov.mode != OVERLAY_COLOR) {
+            cairo_set_source_rgba(cr, 0.06, 0.09, 0.16, dk ? 0.25 : 0.18);
+            cairo_rectangle(cr, 0, 0, sw, sh);
+            cairo_fill(cr);
+        }
     }
 
     /* Pre-selection crosshair guide lines */
@@ -2126,49 +2439,6 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         cairo_move_to(cr, 0, g_ov.my + 0.5); cairo_line_to(cr, sw, g_ov.my + 0.5);
         cairo_move_to(cr, g_ov.mx + 0.5, 0); cairo_line_to(cr, g_ov.mx + 0.5, sh);
         cairo_stroke(cr);
-        cairo_restore(cr);
-    }
-
-    if (g_ov.has_sel) {
-        cairo_save(cr);
-        cairo_rectangle(cr, g_ov.sel.x, g_ov.sel.y, g_ov.sel.w, g_ov.sel.h);
-        cairo_clip(cr);
-        if (g_ov.editing_text_idx >= 0 && g_ov.editing_text_idx < g_ov.annots.count) {
-            /* Render without the currently-edited text annotation to avoid double text */
-            AnnotList tmp = g_ov.annots;
-            int skip = g_ov.editing_text_idx;
-            /* Unified spotlight veil */
-            int spots = 0;
-            for (int i = 0; i < tmp.count; i++) if (tmp.items[i].type == TOOL_SPOTLIGHT) spots++;
-            if (spots > 0) {
-                cairo_save(cr);
-                cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
-                cairo_set_source_rgba(cr, 0, 0, 0, 0.58);
-                cairo_rectangle(cr, 0, 0, sw, sh);
-                for (int i = 0; i < tmp.count; i++) {
-                    if (tmp.items[i].type == TOOL_SPOTLIGHT) {
-                        double rx = fmin(tmp.items[i].x1, tmp.items[i].x2);
-                        double ry = fmin(tmp.items[i].y1, tmp.items[i].y2);
-                        double rw = fabs(tmp.items[i].x2 - tmp.items[i].x1);
-                        double rh = fabs(tmp.items[i].y2 - tmp.items[i].y1);
-                        if (rw >= 2.0 && rh >= 2.0) cairo_rectangle(cr, rx, ry, rw, rh);
-                    }
-                }
-                cairo_fill(cr);
-                cairo_restore(cr);
-            }
-            for (int i = 0; i < tmp.count; i++) {
-                if (i == skip) continue;
-                annot_render_item(cr, g_ov.bg, &tmp.items[i], 0, 0);
-            }
-        } else {
-            annot_render_all(cr, g_ov.bg, &g_ov.annots, 0, 0);
-        }
-        if (g_ov.has_draft) annot_render_item(cr, g_ov.bg, &g_ov.draft, 0, 0);
-        if (g_ov.sel_annot_idx >= 0 && g_ov.sel_annot_idx < g_ov.annots.count &&
-            g_ov.sel_annot_idx != g_ov.editing_text_idx) {
-            annot_render_selection(cr, &g_ov.annots.items[g_ov.sel_annot_idx], 0, 0);
-        }
         cairo_restore(cr);
     }
 
@@ -2213,7 +2483,7 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
                  g_ov.upscale_2x ? " · 2×" : "",
                  "");
         PangoLayout *lo = pango_cairo_create_layout(cr);
-        PangoFontDescription *fd = pango_font_description_from_string("Noto Sans Mono CJK SC Bold 9");
+        PangoFontDescription *fd = ov_font(OVF_MONO_B9);
         pango_layout_set_font_description(lo, fd);
         pango_layout_set_text(lo, dim, -1);
         int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
@@ -2257,7 +2527,7 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         else snprintf(hint, sizeof(hint), "智能元素 · 单击选区/双击直复制 · 滚轮层级 · F 形状 · Shift+F 尺寸 · Tab 仅窗口");
 
         PangoLayout *lo = pango_cairo_create_layout(cr);
-        PangoFontDescription *fd = pango_font_description_from_string("Noto Sans CJK SC 10");
+        PangoFontDescription *fd = ov_font(OVF_SANS_10);
         pango_layout_set_font_description(lo, fd);
         pango_layout_set_text(lo, hint, -1);
         int tw = 0, th = 0; pango_layout_get_pixel_size(lo, &tw, &th);
@@ -3262,10 +3532,12 @@ void overlay_start(OverlayMode mode) {
     g_ov.editing_text_idx = -1;
     annot_init(&g_ov.annots);
 
+    g_ov.overlay_gen = ++g_ov_gen_seq;
     capture_list_window_rects(&g_ov.win_rects);
     g_ov.bg = capture_screen_shm(&g_ov.screen_bounds);
     if (!g_ov.bg) { sholuna_notify("Sholuna 错误", "无法抓取 X11 屏幕画面"); return; }
-    detect_ui_regions_on_surface(g_ov.bg, &g_ov.win_rects);
+    cairo_surface_flush(g_ov.bg);
+    overlay_rebuild_bg_dim();
     snapshot_push_surface_async(g_ov.bg);
 
     Display *dpy = capture_xdisplay();
@@ -3320,6 +3592,7 @@ void overlay_start(OverlayMode mode) {
         app_register_own_window(GDK_WINDOW_XID(gw));
         overlay_set_cursor("crosshair");
     }
+    overlay_spawn_detect();
     gtk_widget_grab_focus(g_ov.area);
     if (!overlay_try_grab_kbd()) {
         g_ov.grab_retries = 0;
@@ -3423,8 +3696,11 @@ bool overlay_start_reedit(const char *image_path) {
     cairo_surface_destroy(raw);
 
     memset(&g_ov, 0, sizeof(g_ov));
+    g_ov.overlay_gen = ++g_ov_gen_seq;
     g_ov.mode = OVERLAY_SNIP;
     g_ov.bg = canvas;
+    cairo_surface_flush(g_ov.bg);
+    overlay_rebuild_bg_dim();
     g_ov.screen_bounds = (Rect){0, 0, sw, sh};
     g_ov.sel = (Rect){ox, oy, rw, rh};
     g_ov.has_sel = true;

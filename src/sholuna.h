@@ -14,7 +14,7 @@
 #include <gtk/gtk.h>
 #include <X11/Xlib.h>
 
-#define SHOLUNA_VERSION "5.2.0"
+#define SHOLUNA_VERSION "5.3.0"
 #define MAX_ANNOTATIONS 512
 #define MAX_HISTORY 64
 #define MAX_PINS 64
@@ -301,8 +301,32 @@ bool simd_has_avx2(void);
 uint64_t simd_row_sad_u8_scalar(const uint8_t *a, const uint8_t *b, int len);
 uint64_t simd_row_sad_u8(const uint8_t *a, const uint8_t *b, int len);
 void simd_rgb24_to_gray(const uint8_t *rgb, uint8_t *gray, size_t pixels);
+void simd_rgb24_to_gray_scalar(const uint8_t *rgb, uint8_t *gray, size_t pixels);
+void simd_bgrx_to_rgb24_opaque(const uint8_t *src, uint8_t *dst, int w, int h,
+                               int src_stride, int dst_stride);
+void simd_bgra_to_rgb24(const uint32_t *src, uint8_t *dst, int w);
+void simd_bgra_to_gray(const uint32_t *src, uint8_t *dst, int w);
+void simd_bgra_unpremul_rgba(const uint32_t *src, uint8_t *dst, int w);
+void simd_darken_rgb24(const uint8_t *src, uint8_t *dst, int w, int h,
+                       int src_stride, int dst_stride,
+                       uint8_t bg_r, uint8_t bg_g, uint8_t bg_b, int alpha_256);
+void simd_box_blur_h_u8(const uint8_t *src, uint8_t *dst, int w, int h, int rad);
+void simd_box_blur_v_u8(const uint8_t *src, uint8_t *dst, int w, int h, int rad);
+void simd_box_blur_h_rgb(const uint8_t *src, uint8_t *dst, int w, int h, int rad);
+void simd_box_blur_v_rgb(const uint8_t *src, uint8_t *dst, int w, int h, int rad);
+void simd_extract_edge_mask_row(const uint8_t *gp, const uint8_t *gc, const uint8_t *gn,
+                                uint8_t *mask, int w, int thresh);
+void simd_match_gray_masked(const uint8_t *g1, const uint8_t *m1,
+                            const uint8_t *g2, const uint8_t *m2,
+                            int len, int thresh,
+                            uint64_t *out_compared, uint64_t *out_mismatch);
+size_t simd_diff_row_bgra(const uint32_t *a, const uint32_t *b, uint32_t *heat_out,
+                          int w, int thresh, int *out_first_x, int *out_last_x);
 size_t simd_diff_count_rgb24_scalar(const uint8_t *a, const uint8_t *b, size_t pixels, int thresh);
 size_t simd_diff_count_rgb24(const uint8_t *a, const uint8_t *b, size_t pixels, int thresh);
+void simd_qr_threshold_row(const uint8_t *gray_row, const uint32_t *integ_top,
+                           const uint32_t *integ_bot, uint8_t *bin_row,
+                           int w, int rad, int y0, int y1, uint32_t bias);
 
 /* index.c */
 typedef struct {
@@ -339,6 +363,7 @@ void actions_show_editor(GtkWindow *parent);
 /* capture.c */
 cairo_surface_t *capture_region_shm(int x, int y, int w, int h);
 cairo_surface_t *capture_screen_shm(Rect *out_bounds);
+void capture_cleanup_shm(void);
 void capture_list_window_rects(WinRectList *list);
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds);
 int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
@@ -381,6 +406,7 @@ void clipboard_init(void);
 void clipboard_cleanup(void);
 bool clipboard_is_chat_app_name(const char *name);
 bool clipboard_copy_smart(cairo_surface_t *surf, const char *filepath, int png_level, int dpi);
+bool clipboard_set_smart_with_bytes(const char *filepath, uint8_t *png_bytes, size_t png_len);
 bool clipboard_copy_smart_file(const char *filepath);
 bool clipboard_copy_file(const char *filepath);
 bool clipboard_copy_image(cairo_surface_t *surf, int png_level, int dpi);

@@ -32,8 +32,8 @@ static int cmp_int(const void *a, const void *b) {
     return (*(const int *)a) - (*(const int *)b);
 }
 
-static inline double px_luma(uint32_t px) {
-    return 0.299 * ((px >> 16) & 0xFFu) + 0.587 * ((px >> 8) & 0xFFu) + 0.114 * (px & 0xFFu);
+static inline int px_luma_int(uint32_t px) {
+    return (int)((((px >> 16) & 0xFFu) * 77u + ((px >> 8) & 0xFFu) * 150u + (px & 0xFFu) * 29u) >> 8);
 }
 
 static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_scale, int *out_pad) {
@@ -46,35 +46,29 @@ static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_s
     int nstride = cairo_image_surface_get_stride(norm);
 
     /* Sample top/bottom/left/right 2px perimeter luminance to detect dark-mode UI */
-    double lsum = 0.0;
+    int64_t lsum = 0;
     int lcnt = 0;
     for (int y = 0; y < sh; y++) {
         const uint32_t *row = (const uint32_t *)(ndata + (size_t)y * (size_t)nstride);
         bool edge_y = (y < 2 || y >= sh - 2);
         for (int x = 0; x < sw; x++) {
             if (edge_y || x < 2 || x >= sw - 2) {
-                lsum += px_luma(row[x]);
+                lsum += px_luma_int(row[x]);
                 lcnt++;
             }
         }
     }
-    double border_luma = lcnt > 0 ? (lsum / lcnt) : 255.0;
-    double bg_luma = border_luma;
+    int border_luma = lcnt > 0 ? (int)(lsum / lcnt) : 255;
+    int bg_luma = border_luma;
 
-    if (border_luma < 115.0) {
+    if (border_luma < 115) {
         /* Invert dark UI screenshot so Tesseract LSTM always sees dark ink on light paper */
         for (int y = 0; y < sh; y++) {
             uint32_t *row = (uint32_t *)(ndata + (size_t)y * (size_t)nstride);
-            for (int x = 0; x < sw; x++) {
-                uint32_t px = row[x];
-                uint32_t r = 255u - ((px >> 16) & 0xFFu);
-                uint32_t g = 255u - ((px >> 8) & 0xFFu);
-                uint32_t b = 255u - (px & 0xFFu);
-                row[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
-            }
+            for (int x = 0; x < sw; x++) row[x] ^= 0x00FFFFFFu;
         }
         cairo_surface_mark_dirty(norm);
-        bg_luma = 255.0 - border_luma;
+        bg_luma = 255 - border_luma;
     }
 
     /* Estimate median ink-band height to normalize glyphs into Tesseract's ~30-48px sweet spot */
@@ -86,9 +80,9 @@ static cairo_surface_t *ocr_prepare_surface(cairo_surface_t *surf, double *out_s
         const uint32_t *row = (const uint32_t *)(ndata + (size_t)y * (size_t)nstride);
         int ink = 0;
         for (int x = 0; x < sw; x++) {
-            double diff = px_luma(row[x]) - bg_luma;
-            if (diff < 0.0) diff = -diff;
-            if (diff > 26.0) ink++;
+            int diff = px_luma_int(row[x]) - bg_luma;
+            if (diff < 0) diff = -diff;
+            if (diff > 26) ink++;
         }
         bool is_ink = (ink >= 2 && ink < max_ink_cols);
         if (is_ink) {

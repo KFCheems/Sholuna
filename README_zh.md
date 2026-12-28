@@ -10,10 +10,25 @@
 
 ## 为什么选择 `Sholuna`？
 
-- **约 576 KB 剥离后原生 ELF 二进制**（`gcc -O2 -s`），内置**运行时 AVX2 SIMD 加速核**，常驻匿名堆约 **17 MB** —— 默认 **月光琉璃（Moonlight Pearl）浅色磨砂主题**（与 Breeze Light 标题栏自然融合），支持在「偏好设置 → 常规 → 外观主题」实时热切换至**暗夜磨砂（Midnight Frost）深色主题**，零 Python、零 Electron、零 Qt 运行时开销。
+- **约 792 KB 剥离后原生 ELF 二进制**（`gcc -O3 -flto=auto -fno-plt -s`），内置 **16 个运行时 AVX2 SIMD 加速核**，常驻匿名堆约 **17 MB** —— 默认 **月光琉璃（Moonlight Pearl）浅色磨砂主题**（与 Breeze Light 标题栏自然融合），支持在「偏好设置 → 常规 → 外观主题」实时热切换至**暗夜磨砂（Midnight Frost）深色主题**，零 Python、零 Electron、零 Qt 运行时开销。
 - **原生 X11 `XGrabKey` 全局快捷键**：直接内置于 `sholuna daemon`（无需 `xbindkeys`），可在「偏好设置 → 快捷键」或 `~/.config/sholuna/config.ini` 实时编辑重载，支持全屏应用/游戏激活时自动禁用（`_NET_WM_STATE_FULLSCREEN`）。
 - **单按钮智能防压缩剪贴板（`COPY_MODE_AUTO` + `INCR`）**：在每次 `SelectionRequest` 时检测粘贴目标窗口的 `WM_CLASS` / `_NET_WM_PID`。对会重压缩位图的聊天软件（微信 / QQ / 飞书 / 钉钉 / 企业微信）仅提供 `text/uri-list` + `x-special/gnome-copied-files`（省略 `image/png`）以发送**无损 `.png` 原图文件**；浏览器、编辑器等其他应用则接收**逐比特无损 `image/png`**（大图自动走 ICCCM `INCR` 分块传输）。
 - **像素级无损采集与非破坏性重编**：通过 X11 `MIT-SHM` 直采显存帧并由 `libpng` 编码（8-bit RGB 或非预乘 32-bit RGBA，写入 `sRGB` 与 `pHYs` DPI 元数据），支持 7 种导出格式（`PNG` / 真矢量 `SVG` / `JPEG` / `WebP` / `AVIF` / `BMP` / `PDF`）及 `.slna` 矢量标注工程侧车文件。
+
+### Turbo Core (v5.3.0) — 实测 `sholuna --bench` 数据（1920×1080，AVX2）
+
+| 工作负载 | 基线 | 优化后 | 加速比 |
+| :--- | ---: | ---: | ---: |
+| 视觉差异热力图（直扫 `simd_diff_row_bgra`，零 RGB24 拷贝） | 7.88 ms | 0.85 ms | **9.30×** |
+| 长截图边缘掩码 + 掩码匹配 + 行 SAD | 2.84 ms | 0.20 ms | **14.15×** |
+| RGB24→灰度 + 差异计数 | 2.94 ms | 0.45 ms | **6.50×** |
+| PNG 编码 1080p（L6 对比 L1 + AVX2 打包/SUB 滤波） | 11.90 ms | 2.22 ms | **5.36×** |
+| 二维码自适应阈值（`uint64_t`+除法 对比 `uint32_t`+AVX2） | 4.82 ms | 1.08 ms | **4.44×** |
+| X11 1080p 采集（`XGetImage` 对比持久化 `MIT-SHM`） | 3.40 ms | 1.17 ms | **2.92×** |
+| 2× Lanczos-3 放大 960×540→1920×1080（单线程 对比 多线程） | 9.24 ms | 4.15 ms | **2.23×** |
+| 浮层暗化 + 3 趟箱式模糊（标量 对比 AVX2 Q16） | 17.48 ms | 12.27 ms | **1.42×** |
+
+其他 v5.3.0 内部优化：`overlay.c` 预渲染 `bg_dim` 遮罩 + 选区级注释缓存 `annot_cache`（FNV-1a 指纹）+ Pango 字体缓存、UI 元素探测与二维码解码异步移出 GTK 主循环、马赛克/模糊画笔单 tile 渲染；`detect.c` 32px 空间桶 L 角配对 + 可复用 5-bit 直方图 scratch 缓冲；`gallery.c` 128 槽 LRU 异步缩略图池 + 80ms 搜索防抖；`index.c` 7 条预编译 SQLite 语句缓存 + `mmap_size`/`cache_size` PRAGMA；`run_daemon()` 退出时调用 `capture_cleanup_shm()` 清理持久共享内存段。
 
 ---
 
@@ -81,7 +96,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng zlib sqlite \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # 运行 28/28 内置自动化自测
+make test       # 运行 29/29 内置自动化自测
 make install    # 安装可执行文件、图标与桌面项至 ~/.local
 ```
 
@@ -106,7 +121,8 @@ sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [输出路�
 sholuna copy <路径>            # 智能无损复制（聊天发文件 / 网页与编辑器直贴 PNG）
 sholuna copy-file <路径>       # 仅以无损 PNG 文件 URI 写入剪贴板
 sholuna copy-image <路径>      # 仅以无损 PNG 图像字节写入剪贴板
-sholuna --self-test            # 运行自动化验证套件（28/28）
+sholuna --bench                # 运行内置 1080p 性能基准测试套装
+sholuna --self-test            # 运行自动化验证套件（29/29）
 sholuna --version
 ```
 
@@ -140,12 +156,12 @@ sholuna --version
 
 ```text
 src/
-├── sholuna.h      # 公共数据结构、配置定义与模块接口 (v5.1.0)
-├── main.c         # Unix-socket IPC 守护进程、CLI 与 28 项 --self-test 自测
+├── sholuna.h      # 公共数据结构、配置定义与模块接口 (v5.3.0)
+├── main.c         # Unix-socket IPC 守护进程、CLI 与 --bench/29 项 --self-test 自测
 ├── hotkey.c       # 原生 X11 XGrabKey 快捷键引擎与全屏窗口保护
 ├── theme.c        # 统一深色磨砂 GTK3 CSS、暗色窗口/菜单辅助与快捷悬浮球
 ├── config.c       # 原子写入 INI 配置与多格式历史扫描
-├── simd.c         # 运行时 AVX2 SIMD 加速核（行 SAD、RGB24 差异计数、灰度化）
+├── simd.c         # 16 个运行时 AVX2 SIMD 加速核（行 SAD、模糊、差异热力、二维码阈值等）
 ├── index.c        # SQLite3 FTS5 trigram OCR 全文索引、收藏、标签与异步队列
 ├── actions.c      # 自定义动作加载/执行（{file}/{dir}/{w}/{h}）与编辑器
 ├── capture.c      # MIT-SHM X11 屏幕采集、窗口矩形探测与 5 帧快照环

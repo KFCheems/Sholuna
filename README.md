@@ -12,10 +12,25 @@
 
 ## Why `Sholuna`?
 
-- **~576 KB stripped native ELF binary** (`gcc -O2 -s`), **runtime AVX2 SIMD kernels**, **~17 MB anonymous heap** — **Moonlight Pearl (月光琉璃)** default frosted-light GTK3 + Cairo UI (blends seamlessly with Breeze Light titlebars) with live-reloadable **Midnight Frost Dark mode** switcher (`Preferences → 常规 → 外观主题`), zero Python, zero Electron, zero Qt runtime bloat.
+- **~792 KB stripped native ELF binary** (`gcc -O3 -flto=auto -fno-plt -s`), **16 runtime AVX2 SIMD kernels**, **~17 MB anonymous heap** — **Moonlight Pearl (月光琉璃)** default frosted-light GTK3 + Cairo UI (blends seamlessly with Breeze Light titlebars) with live-reloadable **Midnight Frost Dark mode** switcher (`Preferences → 常规 → 外观主题`), zero Python, zero Electron, zero Qt runtime bloat.
 - **Native X11 `XGrabKey` global hotkeys**: Built directly into `sholuna daemon` (no `xbindkeys` required), editable from Preferences → 快捷键 or `~/.config/sholuna/config.ini`, with optional fullscreen app/game guard (`_NET_WM_STATE_FULLSCREEN`).
 - **Single Copy button, smart per-app X11 clipboard (`COPY_MODE_AUTO` + `INCR`)**: Inspects the pasting window's `WM_CLASS` / `_NET_WM_PID` on every `SelectionRequest`. Chat apps that re-compress bitmaps (WeChat / QQ / Feishu / DingTalk / wxwork) automatically receive **only** `text/uri-list` + `x-special/gnome-copied-files` (omitting `image/png`) so they send the **lossless `.png` file**; browsers, editors & other apps receive **bit-exact lossless `image/png`** (with ICCCM `INCR` chunked transfer for large 2× PNGs).
 - **Bit-exact lossless capture**: Direct X11 `MIT-SHM` framebuffer capture encoded with `libpng` (8-bit RGB or un-premultiplied 32-bit RGBA with `sRGB` and `pHYs` DPI metadata), plus multi-format & true vector export (`PNG` / `SVG` / `JPEG` / `WebP` / `AVIF` / `BMP` / `PDF`) and non-destructive `.slna` annotation sidecars.
+
+### Turbo Core (v5.3.0) — real `sholuna --bench` numbers (1920×1080, AVX2)
+
+| Workload | Baseline | Optimized | Speedup |
+| :--- | ---: | ---: | ---: |
+| Visual Diff Heatmap (direct `simd_diff_row_bgra`, zero RGB24 copy) | 7.88 ms | 0.85 ms | **9.30×** |
+| Longshot edge-mask + masked match + row SAD | 2.84 ms | 0.20 ms | **14.15×** |
+| RGB24→Gray + DiffCount | 2.94 ms | 0.45 ms | **6.50×** |
+| PNG encode 1080p (L6 vs L1 + AVX2 pack/SUB filter) | 11.90 ms | 2.22 ms | **5.36×** |
+| QR adaptive threshold (`uint64_t`+div vs `uint32_t`+AVX2) | 4.82 ms | 1.08 ms | **4.44×** |
+| X11 1080p capture (`XGetImage` vs persistent `MIT-SHM`) | 3.40 ms | 1.17 ms | **2.92×** |
+| 2× Lanczos-3 upscale 960×540→1920×1080 (ST vs MT) | 9.24 ms | 4.15 ms | **2.23×** |
+| Overlay dim + 3-pass box blur (scalar vs AVX2 Q16) | 17.48 ms | 12.27 ms | **1.42×** |
+
+Other v5.3.0 internals: pre-rendered `bg_dim` veil + selection-level annotation cache (`annot_cache` with FNV-1a fingerprint) + cached Pango fonts in `overlay.c`, asynchronous UI element detection & QR decode off the GTK main loop, single-tile mosaic/blur brush rendering, spatial-bucket L-corner pairing with reusable 5-bit histogram scratch in `detect.c`, 128-slot LRU async thumbnail pool + 80 ms search debounce in `gallery.c`, cached SQLite prepared statements + `mmap_size`/`cache_size` PRAGMAs in `index.c`, and `capture_cleanup_shm()` on daemon shutdown.
 
 ---
 
@@ -83,7 +98,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng zlib sqlite \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # Runs 28/28 built-in automated self-tests
+make test       # Runs 29/29 built-in automated self-tests
 make install    # Installs binary, icon & desktop entry to ~/.local
 ```
 
@@ -108,7 +123,8 @@ sholuna full [--auto|--file|--image] [--2x] [--beautify] [--fmt ext] [output]
 sholuna copy <path>            # Smart lossless copy (chat URI / app PNG)
 sholuna copy-file <path>       # Serve lossless PNG file URI only
 sholuna copy-image <path>      # Serve lossless PNG image bytes only
-sholuna --self-test            # Run automated verification suite (28/28)
+sholuna --bench                # Run built-in 1080p performance benchmark suite
+sholuna --self-test            # Run automated verification suite (29/29)
 sholuna --version
 ```
 
@@ -142,8 +158,8 @@ Inside floating Pin:
 
 ```text
 src/
-├── sholuna.h      # Shared types, config struct, module APIs (v5.1.0)
-├── main.c         # Unix-socket IPC daemon, CLI & 28-part --self-test suite
+├── sholuna.h      # Shared types, config struct, module APIs (v5.3.0)
+├── main.c         # Unix-socket IPC daemon, CLI, --bench & 29-part --self-test suite
 ├── hotkey.c       # Native X11 XGrabKey engine + fullscreen active-window guard
 ├── theme.c        # Unified dark-frosted GTK3 CSS & draggable quick-capture ball
 ├── config.c       # Atomic INI config loader/saver & multi-format history scanner

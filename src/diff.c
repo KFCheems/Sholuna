@@ -5,108 +5,110 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint8_t *surf_to_rgb24(cairo_surface_t *s, int w, int h) {
-    uint8_t *buf = malloc((size_t)w * (size_t)h * 3u);
-    if (!buf) return NULL;
-    cairo_surface_flush(s);
-    int sw = cairo_image_surface_get_width(s), sh = cairo_image_surface_get_height(s);
-    const uint8_t *data = cairo_image_surface_get_data(s);
-    int stride = cairo_image_surface_get_stride(s);
-    for (int y = 0; y < h; y++) {
-        uint8_t *dst = buf + (size_t)y * (size_t)w * 3u;
-        if (y >= sh) { memset(dst, 0, (size_t)w * 3u); continue; }
-        const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
-        for (int x = 0; x < w; x++) {
-            uint32_t px = (x < sw) ? row[x] : 0;
-            dst[x * 3] = (uint8_t)((px >> 16) & 0xFFu);
-            dst[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFFu);
-            dst[x * 3 + 2] = (uint8_t)(px & 0xFFu);
-        }
-    }
-    return buf;
-}
-
 DiffStats diff_compute_stats(cairo_surface_t *a, cairo_surface_t *b, int thresh) {
     DiffStats st = {0};
     if (!a || !b) return st;
+    cairo_surface_flush(a);
+    cairo_surface_flush(b);
     int wa = cairo_image_surface_get_width(a), ha = cairo_image_surface_get_height(a);
     int wb = cairo_image_surface_get_width(b), hb = cairo_image_surface_get_height(b);
     int w = wa > wb ? wa : wb, h = ha > hb ? ha : hb;
     if (w <= 0 || h <= 0) return st;
-    uint8_t *ra = surf_to_rgb24(a, w, h);
-    uint8_t *rb = surf_to_rgb24(b, w, h);
-    if (!ra || !rb) { free(ra); free(rb); return st; }
+    const uint32_t *da = (const uint32_t *)cairo_image_surface_get_data(a);
+    const uint32_t *db = (const uint32_t *)cairo_image_surface_get_data(b);
+    if (!da || !db) return st;
+    int sa = cairo_image_surface_get_stride(a) / 4;
+    int sb = cairo_image_surface_get_stride(b) / 4;
 
-    st.total_px = (size_t)w * (size_t)h;
-    st.changed_px = simd_diff_count_rgb24(ra, rb, st.total_px, thresh);
-    st.diff_pct = st.total_px ? (100.0 * (double)st.changed_px / (double)st.total_px) : 0.0;
+    bool same = (wa == wb && ha == hb);
+    uint32_t *ta = NULL, *tb = NULL;
+    if (!same) {
+        ta = calloc((size_t)w, sizeof(uint32_t));
+        tb = calloc((size_t)w, sizeof(uint32_t));
+        if (!ta || !tb) { free(ta); free(tb); return st; }
+    }
 
+    size_t changed = 0;
     int x0 = w, y0 = h, x1 = -1, y1 = -1;
-    if (st.changed_px > 0) {
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                size_t off = ((size_t)y * (size_t)w + (size_t)x) * 3u;
-                int dr = abs((int)ra[off] - (int)rb[off]);
-                int dg = abs((int)ra[off + 1] - (int)rb[off + 1]);
-                int db = abs((int)ra[off + 2] - (int)rb[off + 2]);
-                if (dr > thresh || dg > thresh || db > thresh) {
-                    if (x < x0) x0 = x;
-                    if (x > x1) x1 = x;
-                    if (y < y0) y0 = y;
-                    if (y > y1) y1 = y;
-                }
-            }
+    for (int y = 0; y < h; y++) {
+        const uint32_t *ra, *rb;
+        if (same) {
+            ra = da + (size_t)y * (size_t)sa;
+            rb = db + (size_t)y * (size_t)sb;
+        } else {
+            if (y < ha) memcpy(ta, da + (size_t)y * (size_t)sa, (size_t)wa * 4u);
+            else memset(ta, 0, (size_t)w * 4u);
+            if (y < hb) memcpy(tb, db + (size_t)y * (size_t)sb, (size_t)wb * 4u);
+            else memset(tb, 0, (size_t)w * 4u);
+            ra = ta; rb = tb;
+        }
+        size_t rc = simd_diff_row_bgra(ra, rb, NULL, w, thresh, &x0, &x1);
+        if (rc > 0) {
+            changed += rc;
+            if (y < y0) y0 = y;
+            y1 = y;
         }
     }
+    free(ta); free(tb);
+
+    st.total_px = (size_t)w * (size_t)h;
+    st.changed_px = changed;
+    st.diff_pct = st.total_px ? (100.0 * (double)st.changed_px / (double)st.total_px) : 0.0;
     if (x1 >= x0 && y1 >= y0) st.bbox = (Rect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 };
-    free(ra); free(rb);
     return st;
 }
 
 cairo_surface_t *diff_render_heatmap(cairo_surface_t *a, cairo_surface_t *b, int thresh,
                                      DiffStats *out_stats) {
     if (!a || !b) return NULL;
+    cairo_surface_flush(a);
+    cairo_surface_flush(b);
     int wa = cairo_image_surface_get_width(a), ha = cairo_image_surface_get_height(a);
     int wb = cairo_image_surface_get_width(b), hb = cairo_image_surface_get_height(b);
     int w = wa > wb ? wa : wb, h = ha > hb ? ha : hb;
-    uint8_t *ra = surf_to_rgb24(a, w, h);
-    uint8_t *rb = surf_to_rgb24(b, w, h);
-    if (!ra || !rb) { free(ra); free(rb); return NULL; }
+    if (w <= 0 || h <= 0) return NULL;
+    const uint32_t *da = (const uint32_t *)cairo_image_surface_get_data(a);
+    const uint32_t *db = (const uint32_t *)cairo_image_surface_get_data(b);
+    if (!da || !db) return NULL;
+    int sa = cairo_image_surface_get_stride(a) / 4;
+    int sb = cairo_image_surface_get_stride(b) / 4;
 
     cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
-    uint8_t *od = cairo_image_surface_get_data(out);
-    int ostride = cairo_image_surface_get_stride(out);
+    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(out); return NULL; }
+    uint32_t *od = (uint32_t *)cairo_image_surface_get_data(out);
+    int ostride = cairo_image_surface_get_stride(out) / 4;
     size_t changed = 0;
     int x0 = w, y0 = h, x1 = -1, y1 = -1;
 
+    bool same = (wa == wb && ha == hb);
+    uint32_t *ta = NULL, *tb = NULL;
+    if (!same) {
+        ta = calloc((size_t)w, sizeof(uint32_t));
+        tb = calloc((size_t)w, sizeof(uint32_t));
+        if (!ta || !tb) { free(ta); free(tb); cairo_surface_destroy(out); return NULL; }
+    }
+
     for (int y = 0; y < h; y++) {
-        uint32_t *row = (uint32_t *)(od + (size_t)y * (size_t)ostride);
-        for (int x = 0; x < w; x++) {
-            size_t off = ((size_t)y * (size_t)w + (size_t)x) * 3u;
-            int dr = abs((int)ra[off] - (int)rb[off]);
-            int dg = abs((int)ra[off + 1] - (int)rb[off + 1]);
-            int db = abs((int)ra[off + 2] - (int)rb[off + 2]);
-            int mx = dr > dg ? dr : dg; if (db > mx) mx = db;
-            if (mx > thresh) {
-                changed++;
-                if (x < x0) x0 = x;
-                if (x > x1) x1 = x;
-                if (y < y0) y0 = y;
-                if (y > y1) y1 = y;
-                /* Vibrant crimson for strong diff, amber for subtle diff */
-                double t = fmin(1.0, (double)(mx - thresh) / 48.0);
-                uint32_t r = 255;
-                uint32_t g = (uint32_t)(176.0 * (1.0 - t) + 45.0 * t);
-                uint32_t bl = (uint32_t)(32.0 * (1.0 - t) + 85.0 * t);
-                row[x] = 0xFF000000u | (r << 16) | (g << 8) | bl;
-            } else {
-                uint32_t lum = (((uint32_t)rb[off] * 77u + (uint32_t)rb[off + 1] * 150u +
-                                 (uint32_t)rb[off + 2] * 29u) >> 8);
-                uint32_t dim = lum / 3u + 24u;
-                row[x] = 0xFF000000u | (dim << 16) | (dim << 8) | (dim + 8u);
-            }
+        const uint32_t *ra, *rb;
+        if (same) {
+            ra = da + (size_t)y * (size_t)sa;
+            rb = db + (size_t)y * (size_t)sb;
+        } else {
+            if (y < ha) memcpy(ta, da + (size_t)y * (size_t)sa, (size_t)wa * 4u);
+            else memset(ta, 0, (size_t)w * 4u);
+            if (y < hb) memcpy(tb, db + (size_t)y * (size_t)sb, (size_t)wb * 4u);
+            else memset(tb, 0, (size_t)w * 4u);
+            ra = ta; rb = tb;
+        }
+        uint32_t *heat_row = od + (size_t)y * (size_t)ostride;
+        size_t rc = simd_diff_row_bgra(ra, rb, heat_row, w, thresh, &x0, &x1);
+        if (rc > 0) {
+            changed += rc;
+            if (y < y0) y0 = y;
+            y1 = y;
         }
     }
+    free(ta); free(tb);
     cairo_surface_mark_dirty(out);
     if (out_stats) {
         out_stats->total_px = (size_t)w * (size_t)h;
@@ -114,7 +116,6 @@ cairo_surface_t *diff_render_heatmap(cairo_surface_t *a, cairo_surface_t *b, int
         out_stats->diff_pct = out_stats->total_px ? (100.0 * (double)changed / (double)out_stats->total_px) : 0.0;
         out_stats->bbox = (x1 >= x0 && y1 >= y0) ? (Rect){ x0, y0, x1 - x0 + 1, y1 - y0 + 1 } : (Rect){0};
     }
-    free(ra); free(rb);
     return out;
 }
 

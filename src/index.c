@@ -12,6 +12,14 @@ typedef struct {
     GAsyncQueue *queue;
     GThread *worker;
     volatile gint stop_flag;
+    /* Cached prepared statements: prepared once, reset+rebound on every reuse */
+    sqlite3_stmt *stmt_fts_del;
+    sqlite3_stmt *stmt_fts_ins;
+    sqlite3_stmt *stmt_upsert;
+    sqlite3_stmt *stmt_sel_tags;
+    sqlite3_stmt *stmt_sel_mtime;
+    sqlite3_stmt *stmt_get_meta;
+    sqlite3_stmt *stmt_count_idx;
 } IndexState;
 
 static IndexState g_idx = {0};
@@ -19,6 +27,21 @@ static bool g_idx_mu_init = false;
 
 static void ensure_mu(void) {
     if (!g_idx_mu_init) { g_mutex_init(&g_idx.mu); g_idx_mu_init = true; }
+}
+
+/* Lazy prepare + reset/clear on reuse. Caller must hold g_idx.mu. */
+static sqlite3_stmt *idx_stmt(sqlite3_stmt **slot, const char *sql) {
+    if (!g_idx.db) return NULL;
+    if (*slot) {
+        sqlite3_reset(*slot);
+        sqlite3_clear_bindings(*slot);
+        return *slot;
+    }
+    if (sqlite3_prepare_v2(g_idx.db, sql, -1, slot, NULL) != SQLITE_OK) {
+        *slot = NULL;
+        return NULL;
+    }
+    return *slot;
 }
 
 static bool has_image_ext(const char *path) {
@@ -30,19 +53,20 @@ static bool has_image_ext(const char *path) {
 }
 
 static void fts_sync_row_locked(const char *path, const char *ocr_text, const char *tags) {
-    sqlite3_stmt *del = NULL;
-    if (sqlite3_prepare_v2(g_idx.db, "DELETE FROM captures_fts WHERE path=?1;", -1, &del, NULL) == SQLITE_OK) {
+    sqlite3_stmt *del = idx_stmt(&g_idx.stmt_fts_del, "DELETE FROM captures_fts WHERE path=?1;");
+    if (del) {
         sqlite3_bind_text(del, 1, path, -1, SQLITE_TRANSIENT);
         sqlite3_step(del);
-        sqlite3_finalize(del);
+        sqlite3_reset(del);
     }
-    sqlite3_stmt *ins = NULL;
-    if (sqlite3_prepare_v2(g_idx.db, "INSERT INTO captures_fts(path, ocr_text, tags) VALUES(?1, ?2, ?3);", -1, &ins, NULL) == SQLITE_OK) {
+    sqlite3_stmt *ins = idx_stmt(&g_idx.stmt_fts_ins,
+                                 "INSERT INTO captures_fts(path, ocr_text, tags) VALUES(?1, ?2, ?3);");
+    if (ins) {
         sqlite3_bind_text(ins, 1, path, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(ins, 2, ocr_text ? ocr_text : "", -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(ins, 3, tags ? tags : "", -1, SQLITE_TRANSIENT);
         sqlite3_step(ins);
-        sqlite3_finalize(ins);
+        sqlite3_reset(ins);
     }
 }
 
@@ -53,31 +77,29 @@ bool index_upsert_sync(const char *path, const char *ocr_text, int w, int h, int
     if (!g_idx.db) { g_mutex_unlock(&g_idx.mu); return false; }
 
     const char *txt = ocr_text ? ocr_text : "";
-    sqlite3_stmt *st = NULL;
     bool ok = false;
-    if (sqlite3_prepare_v2(
-            g_idx.db,
-            "INSERT INTO captures(path, ocr_text, w, h, mtime) VALUES(?1, ?2, ?3, ?4, ?5) "
-            "ON CONFLICT(path) DO UPDATE SET ocr_text=excluded.ocr_text, w=excluded.w, h=excluded.h, mtime=excluded.mtime;",
-            -1, &st, NULL) == SQLITE_OK) {
+    sqlite3_stmt *st = idx_stmt(&g_idx.stmt_upsert,
+        "INSERT INTO captures(path, ocr_text, w, h, mtime) VALUES(?1, ?2, ?3, ?4, ?5) "
+        "ON CONFLICT(path) DO UPDATE SET ocr_text=excluded.ocr_text, w=excluded.w, h=excluded.h, mtime=excluded.mtime;");
+    if (st) {
         sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 2, txt, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int(st, 3, w);
         sqlite3_bind_int(st, 4, h);
         sqlite3_bind_int64(st, 5, (sqlite3_int64)mtime);
         ok = (sqlite3_step(st) == SQLITE_DONE);
-        sqlite3_finalize(st);
+        sqlite3_reset(st);
     }
     if (ok) {
         char tags[128] = {0};
-        sqlite3_stmt *ts = NULL;
-        if (sqlite3_prepare_v2(g_idx.db, "SELECT tags FROM captures WHERE path=?1;", -1, &ts, NULL) == SQLITE_OK) {
+        sqlite3_stmt *ts = idx_stmt(&g_idx.stmt_sel_tags, "SELECT tags FROM captures WHERE path=?1;");
+        if (ts) {
             sqlite3_bind_text(ts, 1, path, -1, SQLITE_TRANSIENT);
             if (sqlite3_step(ts) == SQLITE_ROW) {
                 const unsigned char *tv = sqlite3_column_text(ts, 0);
                 if (tv) snprintf(tags, sizeof(tags), "%s", (const char *)tv);
             }
-            sqlite3_finalize(ts);
+            sqlite3_reset(ts);
         }
         fts_sync_row_locked(path, txt, tags);
     }
@@ -90,13 +112,13 @@ static bool index_needs_update(const char *path, int64_t mtime) {
     g_mutex_lock(&g_idx.mu);
     if (!g_idx.db) { g_mutex_unlock(&g_idx.mu); return false; }
     bool need = true;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(g_idx.db, "SELECT mtime FROM captures WHERE path=?1;", -1, &st, NULL) == SQLITE_OK) {
+    sqlite3_stmt *st = idx_stmt(&g_idx.stmt_sel_mtime, "SELECT mtime FROM captures WHERE path=?1;");
+    if (st) {
         sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(st) == SQLITE_ROW) {
             if ((int64_t)sqlite3_column_int64(st, 0) == mtime) need = false;
         }
-        sqlite3_finalize(st);
+        sqlite3_reset(st);
     }
     g_mutex_unlock(&g_idx.mu);
     return need;
@@ -156,6 +178,9 @@ bool index_init_at_path(const char *db_path) {
     const char *ddl =
         "PRAGMA journal_mode=WAL;"
         "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA mmap_size=67108864;"
+        "PRAGMA cache_size=-8000;"
         "CREATE TABLE IF NOT EXISTS captures("
         "  path TEXT PRIMARY KEY,"
         "  ocr_text TEXT NOT NULL DEFAULT '',"
@@ -205,6 +230,14 @@ void index_close(void) {
     if (g_idx.queue) { g_async_queue_unref(g_idx.queue); g_idx.queue = NULL; }
     if (g_idx_mu_init) {
         g_mutex_lock(&g_idx.mu);
+        sqlite3_stmt **slots[] = {
+            &g_idx.stmt_fts_del, &g_idx.stmt_fts_ins, &g_idx.stmt_upsert,
+            &g_idx.stmt_sel_tags, &g_idx.stmt_sel_mtime,
+            &g_idx.stmt_get_meta, &g_idx.stmt_count_idx
+        };
+        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+            if (*slots[i]) { sqlite3_finalize(*slots[i]); *slots[i] = NULL; }
+        }
         if (g_idx.db) { sqlite3_close(g_idx.db); g_idx.db = NULL; }
         g_mutex_unlock(&g_idx.mu);
     }
@@ -402,8 +435,8 @@ bool index_get_meta(const char *path, bool *starred, char *tags_out, size_t tags
     g_mutex_lock(&g_idx.mu);
     if (!g_idx.db) { g_mutex_unlock(&g_idx.mu); return false; }
     bool found = false;
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(g_idx.db, "SELECT starred, tags FROM captures WHERE path=?1;", -1, &st, NULL) == SQLITE_OK) {
+    sqlite3_stmt *st = idx_stmt(&g_idx.stmt_get_meta, "SELECT starred, tags FROM captures WHERE path=?1;");
+    if (st) {
         sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(st) == SQLITE_ROW) {
             found = true;
@@ -413,7 +446,7 @@ bool index_get_meta(const char *path, bool *starred, char *tags_out, size_t tags
                 if (tv) snprintf(tags_out, tags_sz, "%s", (const char *)tv);
             }
         }
-        sqlite3_finalize(st);
+        sqlite3_reset(st);
     }
     g_mutex_unlock(&g_idx.mu);
     return found;
@@ -430,10 +463,11 @@ void index_remove(const char *path) {
         sqlite3_step(st);
         sqlite3_finalize(st);
     }
-    if (sqlite3_prepare_v2(g_idx.db, "DELETE FROM captures_fts WHERE path=?1;", -1, &st, NULL) == SQLITE_OK) {
+    st = idx_stmt(&g_idx.stmt_fts_del, "DELETE FROM captures_fts WHERE path=?1;");
+    if (st) {
         sqlite3_bind_text(st, 1, path, -1, SQLITE_TRANSIENT);
         sqlite3_step(st);
-        sqlite3_finalize(st);
+        sqlite3_reset(st);
     }
     g_mutex_unlock(&g_idx.mu);
 }
@@ -444,10 +478,11 @@ void index_stats(int *total, int *indexed) {
     ensure_mu();
     g_mutex_lock(&g_idx.mu);
     if (g_idx.db && indexed) {
-        sqlite3_stmt *st = NULL;
-        if (sqlite3_prepare_v2(g_idx.db, "SELECT COUNT(*) FROM captures WHERE ocr_text != '';", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_stmt *st = idx_stmt(&g_idx.stmt_count_idx,
+                                    "SELECT COUNT(*) FROM captures WHERE ocr_text != '';");
+        if (st) {
             if (sqlite3_step(st) == SQLITE_ROW) *indexed = sqlite3_column_int(st, 0);
-            sqlite3_finalize(st);
+            sqlite3_reset(st);
         }
     }
     g_mutex_unlock(&g_idx.mu);

@@ -6,12 +6,16 @@
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <png.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -88,6 +92,196 @@ static double lanczos3(double x) {
     return (sin(px) / px) * (sin(px / 3.0) / (px / 3.0));
 }
 
+static inline uint8_t clamp_i32_u8(int32_t v) {
+    if (v <= 0) return 0;
+    if (v >= 255) return 255;
+    return (uint8_t)v;
+}
+
+typedef struct {
+    const uint8_t *sdata;
+    int sstride, sw, sh, dw, dh;
+    float *tmp;
+    uint8_t *mid;
+    uint8_t *ddata;
+    int dstride;
+    float ke[6], ko[6];
+    int y0, y1;
+} UpscaleTask;
+
+static void upscale_h_strip(const UpscaleTask *t) {
+    int sw = t->sw, dw = t->dw, sstride = t->sstride;
+    const float *ke = t->ke, *ko = t->ko;
+    for (int y = t->y0; y < t->y1; y++) {
+        const uint32_t *row = (const uint32_t *)(t->sdata + (size_t)y * (size_t)sstride);
+        float *trow = t->tmp + (size_t)y * (size_t)dw * 3u;
+        for (int sx = 0; sx < sw; sx++) {
+            float re = 0, ge = 0, be = 0, ro = 0, go = 0, bo = 0;
+            for (int j = 0; j < 6; j++) {
+                int ix = sx + (j - 2);
+                if (ix < 0) ix = 0; else if (ix >= sw) ix = sw - 1;
+                uint32_t px = row[ix];
+                float pr = (float)((px >> 16) & 0xFFu);
+                float pg = (float)((px >> 8) & 0xFFu);
+                float pb = (float)(px & 0xFFu);
+                re += pr * ke[j]; ge += pg * ke[j]; be += pb * ke[j];
+                ro += pr * ko[j]; go += pg * ko[j]; bo += pb * ko[j];
+            }
+            size_t i0 = (size_t)(sx * 2) * 3u;
+            trow[i0] = re; trow[i0 + 1] = ge; trow[i0 + 2] = be;
+            trow[i0 + 3] = ro; trow[i0 + 4] = go; trow[i0 + 5] = bo;
+        }
+    }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx2")))
+static void upscale_v_row_avx2(const float *rows[6], uint8_t *m0, uint8_t *m1,
+                               int len, const float ke[6], const float ko[6]) {
+    __m256 vke0 = _mm256_set1_ps(ke[0]), vke1 = _mm256_set1_ps(ke[1]);
+    __m256 vke2 = _mm256_set1_ps(ke[2]), vke3 = _mm256_set1_ps(ke[3]);
+    __m256 vke4 = _mm256_set1_ps(ke[4]), vke5 = _mm256_set1_ps(ke[5]);
+    __m256 vko0 = _mm256_set1_ps(ko[0]), vko1 = _mm256_set1_ps(ko[1]);
+    __m256 vko2 = _mm256_set1_ps(ko[2]), vko3 = _mm256_set1_ps(ko[3]);
+    __m256 vko4 = _mm256_set1_ps(ko[4]), vko5 = _mm256_set1_ps(ko[5]);
+    __m256 vzero = _mm256_setzero_ps();
+    __m256 v255 = _mm256_set1_ps(255.0f);
+    __m256 vhalf = _mm256_set1_ps(0.5f);
+    int i = 0;
+    for (; i + 8 <= len; i += 8) {
+        __m256 r0 = _mm256_loadu_ps(rows[0] + i);
+        __m256 r1 = _mm256_loadu_ps(rows[1] + i);
+        __m256 r2 = _mm256_loadu_ps(rows[2] + i);
+        __m256 r3 = _mm256_loadu_ps(rows[3] + i);
+        __m256 r4 = _mm256_loadu_ps(rows[4] + i);
+        __m256 r5 = _mm256_loadu_ps(rows[5] + i);
+
+        __m256 ae = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(r0, vke0), _mm256_mul_ps(r1, vke1)),
+                                  _mm256_add_ps(_mm256_mul_ps(r2, vke2), _mm256_mul_ps(r3, vke3)));
+        ae = _mm256_add_ps(ae, _mm256_add_ps(_mm256_mul_ps(r4, vke4), _mm256_mul_ps(r5, vke5)));
+        ae = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(ae, vzero), v255), vhalf);
+        __m256i ie = _mm256_cvttps_epi32(ae);
+        __m256i pe16 = _mm256_packus_epi32(ie, ie);
+        __m128i pe8 = _mm_packus_epi16(
+            _mm_unpacklo_epi64(_mm256_castsi256_si128(pe16), _mm256_extracti128_si256(pe16, 1)),
+            _mm_setzero_si128());
+        _mm_storel_epi64((__m128i *)(m0 + i), pe8);
+
+        __m256 ao = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(r0, vko0), _mm256_mul_ps(r1, vko1)),
+                                  _mm256_add_ps(_mm256_mul_ps(r2, vko2), _mm256_mul_ps(r3, vko3)));
+        ao = _mm256_add_ps(ao, _mm256_add_ps(_mm256_mul_ps(r4, vko4), _mm256_mul_ps(r5, vko5)));
+        ao = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(ao, vzero), v255), vhalf);
+        __m256i io = _mm256_cvttps_epi32(ao);
+        __m256i po16 = _mm256_packus_epi32(io, io);
+        __m128i po8 = _mm_packus_epi16(
+            _mm_unpacklo_epi64(_mm256_castsi256_si128(po16), _mm256_extracti128_si256(po16, 1)),
+            _mm_setzero_si128());
+        _mm_storel_epi64((__m128i *)(m1 + i), po8);
+    }
+    for (; i < len; i++) {
+        float ve = rows[0][i] * ke[0] + rows[1][i] * ke[1] + rows[2][i] * ke[2] +
+                   rows[3][i] * ke[3] + rows[4][i] * ke[4] + rows[5][i] * ke[5];
+        float vo = rows[0][i] * ko[0] + rows[1][i] * ko[1] + rows[2][i] * ko[2] +
+                   rows[3][i] * ko[3] + rows[4][i] * ko[4] + rows[5][i] * ko[5];
+        m0[i] = clamp_u8(ve);
+        m1[i] = clamp_u8(vo);
+    }
+}
+#endif
+
+static void upscale_v_strip(const UpscaleTask *t) {
+    int sh = t->sh, dw = t->dw, len = dw * 3;
+    const float *ke = t->ke, *ko = t->ko;
+#if defined(__x86_64__) && defined(__GNUC__)
+    bool use_avx2 = (len >= 8 && simd_has_avx2());
+#else
+    bool use_avx2 = false;
+#endif
+    for (int sy = t->y0; sy < t->y1; sy++) {
+        uint8_t *m0 = t->mid + (size_t)(sy * 2) * (size_t)len;
+        uint8_t *m1 = m0 + len;
+        const float *rows[6];
+        for (int j = 0; j < 6; j++) {
+            int iy = sy + (j - 2);
+            if (iy < 0) iy = 0; else if (iy >= sh) iy = sh - 1;
+            rows[j] = t->tmp + (size_t)iy * (size_t)len;
+        }
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (use_avx2) { upscale_v_row_avx2(rows, m0, m1, len, ke, ko); continue; }
+#endif
+        for (int i = 0; i < len; i++) {
+            float ve = rows[0][i] * ke[0] + rows[1][i] * ke[1] + rows[2][i] * ke[2] +
+                       rows[3][i] * ke[3] + rows[4][i] * ke[4] + rows[5][i] * ke[5];
+            float vo = rows[0][i] * ko[0] + rows[1][i] * ko[1] + rows[2][i] * ko[2] +
+                       rows[3][i] * ko[3] + rows[4][i] * ko[4] + rows[5][i] * ko[5];
+            m0[i] = clamp_u8(ve);
+            m1[i] = clamp_u8(vo);
+        }
+    }
+}
+
+static void upscale_unsharp_strip(const UpscaleTask *t) {
+    int dw = t->dw, dh = t->dh, rowlen = dw * 3;
+    for (int y = t->y0; y < t->y1; y++) {
+        uint32_t *drow = (uint32_t *)(t->ddata + (size_t)y * (size_t)t->dstride);
+        int ym = y > 0 ? y - 1 : 0;
+        int yp = y + 1 < dh ? y + 1 : dh - 1;
+        const uint8_t *r_m = t->mid + (size_t)ym * (size_t)rowlen;
+        const uint8_t *r_c = t->mid + (size_t)y  * (size_t)rowlen;
+        const uint8_t *r_p = t->mid + (size_t)yp * (size_t)rowlen;
+        for (int x = 0; x < dw; x++) {
+            int xm = x > 0 ? x - 1 : 0;
+            int xp = x + 1 < dw ? x + 1 : dw - 1;
+            size_t im = (size_t)xm * 3u, ic = (size_t)x * 3u, ip = (size_t)xp * 3u;
+            /* Fixed-point unsharp mask (amount ≈ 5/16 = 0.3125 vs 0.30, zero FP div) */
+            int32_t cr = r_c[ic], cg = r_c[ic + 1], cb = r_c[ic + 2];
+            int32_t br = r_m[im] + 2 * r_m[ic] + r_m[ip] + 2 * r_c[im] + 4 * cr + 2 * r_c[ip] +
+                         r_p[im] + 2 * r_p[ic] + r_p[ip];
+            int32_t bg = r_m[im + 1] + 2 * r_m[ic + 1] + r_m[ip + 1] + 2 * r_c[im + 1] + 4 * cg + 2 * r_c[ip + 1] +
+                         r_p[im + 1] + 2 * r_p[ic + 1] + r_p[ip + 1];
+            int32_t bb = r_m[im + 2] + 2 * r_m[ic + 2] + r_m[ip + 2] + 2 * r_c[im + 2] + 4 * cb + 2 * r_c[ip + 2] +
+                         r_p[im + 2] + 2 * r_p[ic + 2] + r_p[ip + 2];
+            int32_t c16r = cr << 4, c16g = cg << 4, c16b = cb << 4;
+            uint32_t or_ = clamp_i32_u8((c16r + (((c16r - br) * 5) >> 4) + 8) >> 4);
+            uint32_t og_ = clamp_i32_u8((c16g + (((c16g - bg) * 5) >> 4) + 8) >> 4);
+            uint32_t ob_ = clamp_i32_u8((c16b + (((c16b - bb) * 5) >> 4) + 8) >> 4);
+            drow[x] = 0xFF000000U | (or_ << 16) | (og_ << 8) | ob_;
+        }
+    }
+}
+
+static void *upscale_h_thread(void *p) { upscale_h_strip((const UpscaleTask *)p); return NULL; }
+static void *upscale_v_thread(void *p) { upscale_v_strip((const UpscaleTask *)p); return NULL; }
+static void *upscale_u_thread(void *p) { upscale_unsharp_strip((const UpscaleTask *)p); return NULL; }
+
+static void run_strip_parallel(void *(*fn)(void *), void (*direct)(const UpscaleTask *),
+                               UpscaleTask *base, int total_rows, int nth) {
+    if (nth <= 1 || total_rows < 32) {
+        base->y0 = 0; base->y1 = total_rows;
+        direct(base);
+        return;
+    }
+    UpscaleTask tasks[8];
+    pthread_t tids[8];
+    int chunk = (total_rows + nth - 1) / nth;
+    int launched = 0;
+    for (int i = 0; i < nth; i++) {
+        int y0 = i * chunk;
+        int y1 = y0 + chunk;
+        if (y0 >= total_rows) break;
+        if (y1 > total_rows) y1 = total_rows;
+        tasks[i] = *base;
+        tasks[i].y0 = y0;
+        tasks[i].y1 = y1;
+        if (pthread_create(&tids[i], NULL, fn, &tasks[i]) == 0) {
+            launched++;
+        } else {
+            direct(&tasks[i]);
+        }
+    }
+    for (int i = 0; i < launched; i++) pthread_join(tids[i], NULL);
+}
+
 cairo_surface_t *surface_upscale_2x_crisp(cairo_surface_t *src) {
     if (!src) return NULL;
     cairo_surface_flush(src);
@@ -97,8 +291,7 @@ cairo_surface_t *surface_upscale_2x_crisp(cairo_surface_t *src) {
     int dh = sh * 2;
     if (sw <= 0 || sh <= 0) return NULL;
 
-    bool has_a = surface_has_alpha(src);
-    if (has_a) {
+    if (surface_has_alpha(src)) {
         cairo_surface_t *dst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
         cairo_t *cr = cairo_create(dst);
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
@@ -111,11 +304,8 @@ cairo_surface_t *surface_upscale_2x_crisp(cairo_surface_t *src) {
         return dst;
     }
 
-    const uint8_t *sdata = cairo_image_surface_get_data(src);
-    int sstride = cairo_image_surface_get_stride(src);
-
-    float *tmp = malloc((size_t)dw * (size_t)sh * 3 * sizeof(float));
-    uint8_t *mid = malloc((size_t)dw * (size_t)dh * 3);
+    float *tmp = malloc((size_t)dw * (size_t)sh * 3u * sizeof(float));
+    uint8_t *mid = malloc((size_t)dw * (size_t)dh * 3u);
     cairo_surface_t *dst = cairo_image_surface_create(CAIRO_FORMAT_RGB24, dw, dh);
     if (!tmp || !mid || cairo_surface_status(dst) != CAIRO_STATUS_SUCCESS) {
         free(tmp); free(mid); cairo_surface_destroy(dst);
@@ -130,119 +320,43 @@ cairo_surface_t *surface_upscale_2x_crisp(cairo_surface_t *src) {
         sum_e += k_even[j];
         sum_o += k_odd[j];
     }
-    for (int j = 0; j < 6; j++) { k_even[j] /= sum_e; k_odd[j] /= sum_o; }
 
-    for (int y = 0; y < sh; y++) {
-        const uint32_t *row = (const uint32_t *)(sdata + (size_t)y * (size_t)sstride);
-        float *trow = tmp + (size_t)y * (size_t)dw * 3;
-        for (int sx = 0; sx < sw; sx++) {
-            float re = 0, ge = 0, be = 0, ro = 0, go = 0, bo = 0;
-            for (int j = 0; j < 6; j++) {
-                int ix = sx + (j - 2);
-                if (ix < 0) ix = 0; else if (ix >= sw) ix = sw - 1;
-                uint32_t px = row[ix];
-                float pr = (float)((px >> 16) & 0xFF);
-                float pg = (float)((px >> 8) & 0xFF);
-                float pb = (float)(px & 0xFF);
-                re += pr * (float)k_even[j]; ge += pg * (float)k_even[j]; be += pb * (float)k_even[j];
-                ro += pr * (float)k_odd[j];  go += pg * (float)k_odd[j];  bo += pb * (float)k_odd[j];
-            }
-            size_t i0 = (size_t)(sx * 2) * 3;
-            trow[i0] = re; trow[i0 + 1] = ge; trow[i0 + 2] = be;
-            trow[i0 + 3] = ro; trow[i0 + 4] = go; trow[i0 + 5] = bo;
-        }
-    }
-
-    for (int sy = 0; sy < sh; sy++) {
-        uint8_t *m0 = mid + (size_t)(sy * 2) * (size_t)dw * 3;
-        uint8_t *m1 = mid + (size_t)(sy * 2 + 1) * (size_t)dw * 3;
-        const float *rows[6];
-        for (int j = 0; j < 6; j++) {
-            int iy = sy + (j - 2);
-            if (iy < 0) iy = 0; else if (iy >= sh) iy = sh - 1;
-            rows[j] = tmp + (size_t)iy * (size_t)dw * 3;
-        }
-        for (int x = 0; x < dw; x++) {
-            size_t off = (size_t)x * 3;
-            double re = 0, ge = 0, be = 0, ro = 0, go = 0, bo = 0;
-            for (int j = 0; j < 6; j++) {
-                re += rows[j][off] * k_even[j]; ge += rows[j][off + 1] * k_even[j]; be += rows[j][off + 2] * k_even[j];
-                ro += rows[j][off] * k_odd[j];  go += rows[j][off + 1] * k_odd[j];  bo += rows[j][off + 2] * k_odd[j];
-            }
-            m0[off] = clamp_u8(re); m0[off + 1] = clamp_u8(ge); m0[off + 2] = clamp_u8(be);
-            m1[off] = clamp_u8(ro); m1[off + 1] = clamp_u8(go); m1[off + 2] = clamp_u8(bo);
-        }
-    }
-    free(tmp);
-
+    UpscaleTask base = {0};
+    base.sdata = cairo_image_surface_get_data(src);
+    base.sstride = cairo_image_surface_get_stride(src);
+    base.sw = sw; base.sh = sh; base.dw = dw; base.dh = dh;
+    base.tmp = tmp; base.mid = mid;
     cairo_surface_flush(dst);
-    uint8_t *ddata = cairo_image_surface_get_data(dst);
-    int dstride = cairo_image_surface_get_stride(dst);
-    const double amount = 0.30;
-
-    for (int y = 0; y < dh; y++) {
-        uint32_t *drow = (uint32_t *)(ddata + (size_t)y * (size_t)dstride);
-        int ym = y > 0 ? y - 1 : 0;
-        int yp = y + 1 < dh ? y + 1 : dh - 1;
-        const uint8_t *r_m = mid + (size_t)ym * (size_t)dw * 3;
-        const uint8_t *r_c = mid + (size_t)y  * (size_t)dw * 3;
-        const uint8_t *r_p = mid + (size_t)yp * (size_t)dw * 3;
-        for (int x = 0; x < dw; x++) {
-            int xm = x > 0 ? x - 1 : 0;
-            int xp = x + 1 < dw ? x + 1 : dw - 1;
-            size_t im = (size_t)xm * 3, ic = (size_t)x * 3, ip = (size_t)xp * 3;
-            uint8_t out_c[3];
-            for (int c = 0; c < 3; c++) {
-                double blur = (
-                    (double)r_m[im + c] + 2.0 * r_m[ic + c] + r_m[ip + c] +
-                    2.0 * r_c[im + c] + 4.0 * r_c[ic + c] + 2.0 * r_c[ip + c] +
-                    (double)r_p[im + c] + 2.0 * r_p[ic + c] + r_p[ip + c]
-                ) / 16.0;
-                out_c[c] = clamp_u8((double)r_c[ic + c] + amount * ((double)r_c[ic + c] - blur));
-            }
-            drow[x] = 0xFF000000U | ((uint32_t)out_c[0] << 16) |
-                      ((uint32_t)out_c[1] << 8) | (uint32_t)out_c[2];
-        }
+    base.ddata = cairo_image_surface_get_data(dst);
+    base.dstride = cairo_image_surface_get_stride(dst);
+    for (int j = 0; j < 6; j++) {
+        base.ke[j] = (float)(k_even[j] / sum_e);
+        base.ko[j] = (float)(k_odd[j] / sum_o);
     }
+
+    int nth = 1;
+    if ((int64_t)sw * (int64_t)sh >= 65536) {
+        long nc = sysconf(_SC_NPROCESSORS_ONLN);
+        if (nc < 2) nc = 2;
+        if (nc > 8) nc = 8;
+        nth = (int)nc;
+    }
+
+    run_strip_parallel(upscale_h_thread, upscale_h_strip, &base, sh, nth);
+    run_strip_parallel(upscale_v_thread, upscale_v_strip, &base, sh, nth);
+    free(tmp);
+    run_strip_parallel(upscale_u_thread, upscale_unsharp_strip, &base, dh, nth);
     free(mid);
     cairo_surface_mark_dirty(dst);
     return dst;
 }
 
 static void box_blur_alpha_h(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
-    for (int y = 0; y < h; y++) {
-        const uint8_t *sr = src + (size_t)y * (size_t)w;
-        uint8_t *dr = dst + (size_t)y * (size_t)w;
-        int sum = 0;
-        for (int i = -rad; i <= rad; i++) {
-            int ix = i < 0 ? 0 : (i >= w ? w - 1 : i);
-            sum += sr[ix];
-        }
-        for (int x = 0; x < w; x++) {
-            dr[x] = (uint8_t)(sum / win);
-            int il = x - rad; if (il < 0) il = 0;
-            int ir = x + rad + 1; if (ir >= w) ir = w - 1;
-            sum += sr[ir] - sr[il];
-        }
-    }
+    simd_box_blur_h_u8(src, dst, w, h, rad);
 }
 
 static void box_blur_alpha_v(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
-    for (int x = 0; x < w; x++) {
-        int sum = 0;
-        for (int i = -rad; i <= rad; i++) {
-            int iy = i < 0 ? 0 : (i >= h ? h - 1 : i);
-            sum += src[(size_t)iy * (size_t)w + (size_t)x];
-        }
-        for (int y = 0; y < h; y++) {
-            dst[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)(sum / win);
-            int it = y - rad; if (it < 0) it = 0;
-            int ib = y + rad + 1; if (ib >= h) ib = h - 1;
-            sum += src[(size_t)ib * (size_t)w + (size_t)x] - src[(size_t)it * (size_t)w + (size_t)x];
-        }
-    }
+    simd_box_blur_v_u8(src, dst, w, h, rad);
 }
 
 static void round_rect_clip(cairo_t *cr, double x, double y, double w, double h, double r) {
@@ -532,6 +646,9 @@ static bool write_png_common(png_structp png_ptr, png_infop info_ptr,
     if (!row_out) return false;
 
     png_set_compression_level(png_ptr, compression_level);
+    if (compression_level == 0) png_set_filter(png_ptr, 0, PNG_FILTER_NONE);
+    else if (compression_level <= 3) png_set_filter(png_ptr, 0, PNG_FILTER_SUB);
+    else png_set_filter(png_ptr, 0, PNG_FILTER_SUB | PNG_FILTER_UP);
     png_set_IHDR(png_ptr, info_ptr, (png_uint_32)w, (png_uint_32)h, 8,
                  rgba ? PNG_COLOR_TYPE_RGBA : PNG_COLOR_TYPE_RGB,
                  PNG_INTERLACE_NONE,
@@ -543,34 +660,8 @@ static bool write_png_common(png_structp png_ptr, png_infop info_ptr,
 
     for (int y = 0; y < h; y++) {
         const uint32_t *src = (const uint32_t *)(data + (size_t)y * (size_t)stride);
-        if (rgba) {
-            for (int x = 0; x < w; x++) {
-                uint32_t px = src[x];
-                uint32_t a = (px >> 24) & 0xFF;
-                uint32_t r = (px >> 16) & 0xFF;
-                uint32_t g = (px >> 8) & 0xFF;
-                uint32_t b = px & 0xFF;
-                if (a > 0 && a < 255) {
-                    /* Un-premultiply Cairo premultiplied ARGB32 */
-                    r = (r * 255U + a / 2U) / a; if (r > 255U) r = 255U;
-                    g = (g * 255U + a / 2U) / a; if (g > 255U) g = 255U;
-                    b = (b * 255U + a / 2U) / a; if (b > 255U) b = 255U;
-                } else if (a == 0) {
-                    r = g = b = 0;
-                }
-                row_out[x * 4]     = (uint8_t)r;
-                row_out[x * 4 + 1] = (uint8_t)g;
-                row_out[x * 4 + 2] = (uint8_t)b;
-                row_out[x * 4 + 3] = (uint8_t)a;
-            }
-        } else {
-            for (int x = 0; x < w; x++) {
-                uint32_t px = src[x];
-                row_out[x * 3]     = (uint8_t)((px >> 16) & 0xFF);
-                row_out[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFF);
-                row_out[x * 3 + 2] = (uint8_t)(px & 0xFF);
-            }
-        }
+        if (rgba) simd_bgra_unpremul_rgba(src, row_out, w);
+        else simd_bgra_to_rgb24(src, row_out, w);
         png_write_row(png_ptr, row_out);
     }
 

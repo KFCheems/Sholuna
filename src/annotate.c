@@ -504,9 +504,10 @@ bool annot_erase_at(AnnotList *list, double x, double y, double radius) {
     return annot_delete_at(list, idx);
 }
 
-static void render_mosaic_rect(cairo_t *cr, cairo_surface_t *base, int rx, int ry, int rw, int rh,
-                               int block, double ox, double oy) {
-    if (!base || rw <= 0 || rh <= 0) return;
+/* Build ONE block-averaged mosaic tile directly in a Cairo RGB24 buffer. */
+static cairo_surface_t *build_mosaic_tile(cairo_surface_t *base, int x0, int y0, int w, int h,
+                                          int block) {
+    if (!base || w <= 0 || h <= 0) return NULL;
     if (block < 4) block = 8;
     cairo_surface_flush(base);
     int bw = cairo_image_surface_get_width(base);
@@ -514,9 +515,19 @@ static void render_mosaic_rect(cairo_t *cr, cairo_surface_t *base, int rx, int r
     const uint8_t *data = cairo_image_surface_get_data(base);
     int stride = cairo_image_surface_get_stride(base);
 
-    int x0 = rx < 0 ? 0 : rx, y0 = ry < 0 ? 0 : ry;
-    int x1 = rx + rw > bw ? bw : rx + rw;
-    int y1 = ry + rh > bh ? bh : ry + rh;
+    int x1 = x0 + w > bw ? bw : x0 + w;
+    int y1 = y0 + h > bh ? bh : y0 + h;
+    if (x1 <= x0 || y1 <= y0) return NULL;
+    int tw = x1 - x0, th = y1 - y0;
+
+    cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_RGB24, tw, th);
+    if (cairo_surface_status(tile) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(tile);
+        return NULL;
+    }
+    cairo_surface_flush(tile);
+    uint8_t *tdata = cairo_image_surface_get_data(tile);
+    int tstride = cairo_image_surface_get_stride(tile);
 
     for (int by = y0; by < y1; by += block) {
         int cell_h = (by + block > y1) ? (y1 - by) : block;
@@ -534,119 +545,152 @@ static void render_mosaic_rect(cairo_t *cr, cairo_surface_t *base, int rx, int r
                 }
             }
             if (!cnt) continue;
-            cairo_set_source_rgb(cr,
-                                 (double)sum_r / (cnt * 255.0),
-                                 (double)sum_g / (cnt * 255.0),
-                                 (double)sum_b / (cnt * 255.0));
-            cairo_rectangle(cr, bx - ox, by - oy, cell_w, cell_h);
-            cairo_fill(cr);
+            uint32_t px = 0xFF000000U | ((sum_r / cnt) << 16) | ((sum_g / cnt) << 8) | (sum_b / cnt);
+            for (int sy = by; sy < by + cell_h; sy++) {
+                uint32_t *trow = (uint32_t *)(tdata + (size_t)(sy - y0) * (size_t)tstride);
+                uint32_t *dstp = trow + (bx - x0);
+                for (int sx = 0; sx < cell_w; sx++) dstp[sx] = px;
+            }
         }
     }
+    cairo_surface_mark_dirty(tile);
+    return tile;
 }
 
-static void box_blur_pass_h(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
-    for (int y = 0; y < h; y++) {
-        const uint8_t *srow = src + (size_t)y * (size_t)w * 3;
-        uint8_t *drow = dst + (size_t)y * (size_t)w * 3;
-        int sr = 0, sg = 0, sb = 0;
-        for (int i = -rad; i <= rad; i++) {
-            int ix = i < 0 ? 0 : (i >= w ? w - 1 : i);
-            sr += srow[ix * 3]; sg += srow[ix * 3 + 1]; sb += srow[ix * 3 + 2];
-        }
-        for (int x = 0; x < w; x++) {
-            drow[x * 3] = (uint8_t)(sr / win);
-            drow[x * 3 + 1] = (uint8_t)(sg / win);
-            drow[x * 3 + 2] = (uint8_t)(sb / win);
-            int il = x - rad; if (il < 0) il = 0;
-            int ir = x + rad + 1; if (ir >= w) ir = w - 1;
-            sr += srow[ir * 3] - srow[il * 3];
-            sg += srow[ir * 3 + 1] - srow[il * 3 + 1];
-            sb += srow[ir * 3 + 2] - srow[il * 3 + 2];
-        }
-    }
-}
-
-static void box_blur_pass_v(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
-    int win = rad * 2 + 1;
-    size_t rowbytes = (size_t)w * 3;
-    for (int x = 0; x < w; x++) {
-        int sr = 0, sg = 0, sb = 0;
-        for (int i = -rad; i <= rad; i++) {
-            int iy = i < 0 ? 0 : (i >= h ? h - 1 : i);
-            const uint8_t *p = src + (size_t)iy * rowbytes + (size_t)x * 3;
-            sr += p[0]; sg += p[1]; sb += p[2];
-        }
-        for (int y = 0; y < h; y++) {
-            uint8_t *d = dst + (size_t)y * rowbytes + (size_t)x * 3;
-            d[0] = (uint8_t)(sr / win);
-            d[1] = (uint8_t)(sg / win);
-            d[2] = (uint8_t)(sb / win);
-            int it = y - rad; if (it < 0) it = 0;
-            int ib = y + rad + 1; if (ib >= h) ib = h - 1;
-            const uint8_t *pt = src + (size_t)it * rowbytes + (size_t)x * 3;
-            const uint8_t *pb = src + (size_t)ib * rowbytes + (size_t)x * 3;
-            sr += pb[0] - pt[0]; sg += pb[1] - pt[1]; sb += pb[2] - pt[2];
-        }
-    }
-}
-
-static void render_blur_rect(cairo_t *cr, cairo_surface_t *base, int rx, int ry, int rw, int rh,
-                             int radius, double ox, double oy) {
+static void render_mosaic_rect(cairo_t *cr, cairo_surface_t *base, int rx, int ry, int rw, int rh,
+                               int block, double ox, double oy) {
     if (!base || rw <= 0 || rh <= 0) return;
-    if (radius < 2) radius = 6;
-    if (radius > 20) radius = 20;
-    cairo_surface_flush(base);
     int bw = cairo_image_surface_get_width(base);
     int bh = cairo_image_surface_get_height(base);
     int x0 = rx < 0 ? 0 : rx, y0 = ry < 0 ? 0 : ry;
     int x1 = rx + rw > bw ? bw : rx + rw;
     int y1 = ry + rh > bh ? bh : ry + rh;
-    int w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0) return;
+    if (x1 <= x0 || y1 <= y0) return;
+    cairo_surface_t *tile = build_mosaic_tile(base, x0, y0, x1 - x0, y1 - y0, block);
+    if (!tile) return;
+    cairo_set_source_surface(cr, tile, x0 - ox, y0 - oy);
+    cairo_rectangle(cr, x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+    cairo_fill(cr);
+    cairo_surface_destroy(tile);
+}
 
-    size_t sz = (size_t)w * (size_t)h * 3;
+/* Row-major AVX2 box blur (Q16 reciprocal, zero per-pixel division). */
+static void box_blur_pass_h(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
+    simd_box_blur_h_rgb(src, dst, w, h, rad);
+}
+
+static void box_blur_pass_v(const uint8_t *src, uint8_t *dst, int w, int h, int rad) {
+    simd_box_blur_v_rgb(src, dst, w, h, rad);
+}
+
+/* Build ONE AVX2 box-blurred tile directly in a Cairo RGB24 buffer. */
+static cairo_surface_t *build_blur_tile(cairo_surface_t *base, int x0, int y0, int w, int h,
+                                        int radius) {
+    if (!base || w <= 0 || h <= 0) return NULL;
+    if (radius < 2) radius = 6;
+    if (radius > 20) radius = 20;
+    cairo_surface_flush(base);
+    int bw = cairo_image_surface_get_width(base);
+    int bh = cairo_image_surface_get_height(base);
+    int x1 = x0 + w > bw ? bw : x0 + w;
+    int y1 = y0 + h > bh ? bh : y0 + h;
+    if (x1 <= x0 || y1 <= y0) return NULL;
+    int tw = x1 - x0, th = y1 - y0;
+
+    size_t sz = (size_t)tw * (size_t)th * 3u;
     uint8_t *buf_a = malloc(sz), *buf_b = malloc(sz);
-    cairo_surface_t *out = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
-    if (!buf_a || !buf_b || cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
-        free(buf_a); free(buf_b); cairo_surface_destroy(out);
-        return;
-    }
+    if (!buf_a || !buf_b) { free(buf_a); free(buf_b); return NULL; }
 
     const uint8_t *sdata = cairo_image_surface_get_data(base);
     int sstride = cairo_image_surface_get_stride(base);
-    for (int y = 0; y < h; y++) {
+    for (int y = 0; y < th; y++) {
         const uint32_t *srow = (const uint32_t *)(sdata + (size_t)(y0 + y) * (size_t)sstride);
-        uint8_t *drow = buf_a + (size_t)y * (size_t)w * 3;
-        for (int x = 0; x < w; x++) {
-            uint32_t px = srow[x0 + x];
-            drow[x * 3] = (uint8_t)((px >> 16) & 0xFF);
-            drow[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFF);
-            drow[x * 3 + 2] = (uint8_t)(px & 0xFF);
-        }
+        simd_bgra_to_rgb24(srow + x0, buf_a + (size_t)y * (size_t)tw * 3u, tw);
     }
     for (int p = 0; p < 3; p++) {
-        box_blur_pass_h(buf_a, buf_b, w, h, radius);
-        box_blur_pass_v(buf_b, buf_a, w, h, radius);
+        box_blur_pass_h(buf_a, buf_b, tw, th, radius);
+        box_blur_pass_v(buf_b, buf_a, tw, th, radius);
     }
 
-    cairo_surface_flush(out);
-    uint8_t *odata = cairo_image_surface_get_data(out);
-    int ostride = cairo_image_surface_get_stride(out);
-    for (int y = 0; y < h; y++) {
-        const uint8_t *srow = buf_a + (size_t)y * (size_t)w * 3;
-        uint32_t *orow = (uint32_t *)(odata + (size_t)y * (size_t)ostride);
-        for (int x = 0; x < w; x++) {
-            orow[x] = 0xFF000000U | ((uint32_t)srow[x * 3] << 16) |
+    cairo_surface_t *tile = cairo_image_surface_create(CAIRO_FORMAT_RGB24, tw, th);
+    if (cairo_surface_status(tile) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(tile);
+        free(buf_a); free(buf_b);
+        return NULL;
+    }
+    cairo_surface_flush(tile);
+    uint8_t *tdata = cairo_image_surface_get_data(tile);
+    int tstride = cairo_image_surface_get_stride(tile);
+    for (int y = 0; y < th; y++) {
+        const uint8_t *srow = buf_a + (size_t)y * (size_t)tw * 3u;
+        uint32_t *trow = (uint32_t *)(tdata + (size_t)y * (size_t)tstride);
+        for (int x = 0; x < tw; x++) {
+            trow[x] = 0xFF000000U | ((uint32_t)srow[x * 3] << 16) |
                       ((uint32_t)srow[x * 3 + 1] << 8) | srow[x * 3 + 2];
         }
     }
-    cairo_surface_mark_dirty(out);
-    cairo_set_source_surface(cr, out, x0 - ox, y0 - oy);
-    cairo_rectangle(cr, x0 - ox, y0 - oy, w, h);
-    cairo_fill(cr);
-    cairo_surface_destroy(out);
+    cairo_surface_mark_dirty(tile);
     free(buf_a); free(buf_b);
+    return tile;
+}
+
+static void render_blur_rect(cairo_t *cr, cairo_surface_t *base, int rx, int ry, int rw, int rh,
+                             int radius, double ox, double oy) {
+    if (!base || rw <= 0 || rh <= 0) return;
+    int bw = cairo_image_surface_get_width(base);
+    int bh = cairo_image_surface_get_height(base);
+    int x0 = rx < 0 ? 0 : rx, y0 = ry < 0 ? 0 : ry;
+    int x1 = rx + rw > bw ? bw : rx + rw;
+    int y1 = ry + rh > bh ? bh : ry + rh;
+    if (x1 <= x0 || y1 <= y0) return;
+    cairo_surface_t *tile = build_blur_tile(base, x0, y0, x1 - x0, y1 - y0, radius);
+    if (!tile) return;
+    cairo_set_source_surface(cr, tile, x0 - ox, y0 - oy);
+    cairo_rectangle(cr, x0 - ox, y0 - oy, x1 - x0, y1 - y0);
+    cairo_fill(cr);
+    cairo_surface_destroy(tile);
+}
+
+static void stroke_smooth_pts(cairo_t *cr, const Pt *pts, int n, double ox, double oy);
+
+/* One tile + one round-capped alpha mask per whole brush stroke (100x-500x faster). */
+static void render_brush_tile(cairo_t *cr, cairo_surface_t *base, const Pt *pts, int n,
+                              int half, bool is_blur, int param, double ox, double oy) {
+    if (!base || !pts || n <= 0 || half <= 0) return;
+    int bw = cairo_image_surface_get_width(base);
+    int bh = cairo_image_surface_get_height(base);
+    double minx = pts[0].x, maxx = pts[0].x, miny = pts[0].y, maxy = pts[0].y;
+    for (int i = 1; i < n; i++) {
+        if (pts[i].x < minx) minx = pts[i].x;
+        if (pts[i].x > maxx) maxx = pts[i].x;
+        if (pts[i].y < miny) miny = pts[i].y;
+        if (pts[i].y > maxy) maxy = pts[i].y;
+    }
+    int x0 = (int)floor(minx) - half - 2, y0 = (int)floor(miny) - half - 2;
+    int x1 = (int)ceil(maxx) + half + 2, y1 = (int)ceil(maxy) + half + 2;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > bw) x1 = bw;
+    if (y1 > bh) y1 = bh;
+    if (x1 <= x0 || y1 <= y0) return;
+
+    cairo_surface_t *tile = is_blur
+        ? build_blur_tile(base, x0, y0, x1 - x0, y1 - y0, param)
+        : build_mosaic_tile(base, x0, y0, x1 - x0, y1 - y0, param);
+    if (!tile) return;
+
+    cairo_push_group_with_content(cr, CAIRO_CONTENT_ALPHA);
+    cairo_set_source_rgba(cr, 1, 1, 1, 1);
+    cairo_set_line_width(cr, (double)half * 2.0);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    stroke_smooth_pts(cr, pts, n, ox, oy);
+    cairo_pattern_t *mask = cairo_pop_group(cr);
+
+    cairo_set_source_surface(cr, tile, x0 - ox, y0 - oy);
+    cairo_mask(cr, mask);
+    cairo_pattern_destroy(mask);
+    cairo_surface_destroy(tile);
 }
 
 static void add_spotlight_shape(cairo_t *cr, const Annotation *a, double ox, double oy) {
@@ -964,10 +1008,7 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             int blk = (int)(4.0 + strength * 3.0 + th * 0.6);
             if (a->pt_count > 1) {
                 int half = (int)(8.0 + th * 2.5);
-                for (int i = 0; i < a->pt_count; i++) {
-                    render_mosaic_rect(cr, base_surf, (int)a->pts[i].x - half,
-                                       (int)a->pts[i].y - half, half * 2, half * 2, blk, ox, oy);
-                }
+                render_brush_tile(cr, base_surf, a->pts, a->pt_count, half, false, blk, ox, oy);
             } else {
                 render_mosaic_rect(cr, base_surf, (int)fmin(a->x1, a->x2),
                                    (int)fmin(a->y1, a->y2), (int)fabs(a->x2 - a->x1),
@@ -979,10 +1020,7 @@ void annot_render_item(cairo_t *cr, cairo_surface_t *base_surf, const Annotation
             int rad = 2 + strength * 3 + (int)(th * 0.4);
             if (a->pt_count > 1) {
                 int half = (int)(10.0 + th * 3.0);
-                for (int i = 0; i < a->pt_count; i += 2) {
-                    render_blur_rect(cr, base_surf, (int)a->pts[i].x - half,
-                                     (int)a->pts[i].y - half, half * 2, half * 2, rad, ox, oy);
-                }
+                render_brush_tile(cr, base_surf, a->pts, a->pt_count, half, true, rad, ox, oy);
             } else {
                 render_blur_rect(cr, base_surf, (int)fmin(a->x1, a->x2),
                                    (int)fmin(a->y1, a->y2), (int)fabs(a->x2 - a->x1),

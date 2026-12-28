@@ -13,11 +13,19 @@ static void rgb_to_gray(const uint8_t *rgb, uint8_t *gray, int w, int h) {
 }
 
 static void transpose_rgb24(const uint8_t *src, int w, int h, uint8_t *dst) {
-    for (int y = 0; y < h; y++) {
-        const uint8_t *sr = src + (size_t)y * (size_t)w * 3u;
-        for (int x = 0; x < w; x++) {
-            uint8_t *dp = dst + ((size_t)x * (size_t)h + (size_t)y) * 3u;
-            dp[0] = sr[x * 3]; dp[1] = sr[x * 3 + 1]; dp[2] = sr[x * 3 + 2];
+    /* 32x32 cache-blocked transpose: both source row and destination column stay in L1 */
+    for (int by = 0; by < h; by += 32) {
+        int ye = by + 32 < h ? by + 32 : h;
+        for (int bx = 0; bx < w; bx += 32) {
+            int xe = bx + 32 < w ? bx + 32 : w;
+            for (int y = by; y < ye; y++) {
+                const uint8_t *sr = src + (size_t)y * (size_t)w * 3u;
+                for (int x = bx; x < xe; x++) {
+                    const uint8_t *sp = sr + (size_t)x * 3u;
+                    uint8_t *dp = dst + ((size_t)x * (size_t)h + (size_t)y) * 3u;
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+                }
+            }
         }
     }
 }
@@ -109,17 +117,15 @@ static void extract_gray_roi_and_mask(const uint8_t *gray, int stride, int mx0, 
         memcpy(out_g + (size_t)y * (size_t)mw,
                gray + (size_t)(my0 + y) * (size_t)stride + (size_t)mx0, (size_t)mw);
     }
-    memset(out_m, 0, (size_t)mw * (size_t)mh);
+    /* Only the border rows need clearing: the SIMD row kernel writes every column of each interior row */
+    if (mh > 0) memset(out_m, 0, (size_t)mw);
+    if (mh > 1) memset(out_m + (size_t)(mh - 1) * (size_t)mw, 0, (size_t)mw);
     for (int y = 1; y < mh - 1; y++) {
         const uint8_t *gp = out_g + (size_t)(y - 1) * (size_t)mw;
         const uint8_t *gc = out_g + (size_t)y * (size_t)mw;
         const uint8_t *gn = out_g + (size_t)(y + 1) * (size_t)mw;
         uint8_t *mr = out_m + (size_t)y * (size_t)mw;
-        for (int x = 1; x < mw - 1; x++) {
-            int gx = abs((int)gc[x + 1] - (int)gc[x - 1]);
-            int gy = abs((int)gn[x] - (int)gp[x]);
-            if (gx >= 5 || gy >= 5) mr[x] = 255;
-        }
+        simd_extract_edge_mask_row(gp, gc, gn, mr, mw, 5);
     }
 }
 
@@ -159,13 +165,7 @@ static double match_gray_fast(const uint8_t *g1, const uint8_t *m1,
         const uint8_t *rm1 = m1 + (size_t)ay * (size_t)w;
         const uint8_t *r2 = g2 + (size_t)y * (size_t)w;
         const uint8_t *rm2 = m2 + (size_t)y * (size_t)w;
-        for (int x = 0; x < w; x++) {
-            if (rm1[x] | rm2[x]) {
-                compared++;
-                int d = (int)r1[x] - (int)r2[x];
-                if (d > 10 || d < -10) mismatch++;
-            }
-        }
+        simd_match_gray_masked(r1, rm1, r2, rm2, w, 10, &compared, &mismatch);
     }
     int ov_area = (y1 - y0) * w;
     int req = (ov_area * 2) / 100;
@@ -233,22 +233,16 @@ static void insert_cand(DispCand *arr, int max_n, int dy, double err) {
 
 #define SIG_BINS 32
 
-static void compute_row_sigs_rgb(const uint8_t *rgb, int full_w, int mx0, int my0,
-                                 int mw, int mh, uint8_t *sigs) {
-    size_t rowbytes = (size_t)full_w * 3u;
+static void compute_row_sigs_gray(const uint8_t *gray, int mw, int mh, uint8_t *sigs) {
     for (int y = 0; y < mh; y++) {
-        const uint8_t *row = rgb + (size_t)(my0 + y) * rowbytes + (size_t)mx0 * 3u;
+        const uint8_t *row = gray + (size_t)y * (size_t)mw;
         uint8_t *s = sigs + (size_t)y * SIG_BINS;
         for (int b = 0; b < SIG_BINS; b++) {
             int x0 = (b * mw) / SIG_BINS;
             int x1 = ((b + 1) * mw) / SIG_BINS;
             if (x1 <= x0) x1 = x0 + 1;
             uint32_t sum = 0;
-            for (int x = x0; x < x1; x++) {
-                int i = x * 3;
-                sum += (uint32_t)(((unsigned)row[i] * 77u + (unsigned)row[i + 1] * 150u +
-                                   (unsigned)row[i + 2] * 29u) >> 8);
-            }
+            for (int x = x0; x < x1; x++) sum += row[x];
             s[b] = (uint8_t)(sum / (uint32_t)(x1 - x0));
         }
     }
@@ -281,8 +275,8 @@ static bool pyramid_match_dy(const uint8_t *anchor_rgb, const uint8_t *anchor_gr
     uint8_t *s2 = malloc((size_t)mh * SIG_BINS);
     uint8_t *row_act = malloc((size_t)mh);
     if (s1 && s2 && row_act) {
-        compute_row_sigs_rgb(anchor_rgb, full_w, mx0, my0, mw, mh, s1);
-        compute_row_sigs_rgb(cur_rgb, full_w, mx0, my0, mw, mh, s2);
+        compute_row_sigs_gray(g1, mw, mh, s1);
+        compute_row_sigs_gray(g2, mw, mh, s2);
         for (int y = 0; y < mh; y++) {
             const uint8_t *mr = m2 + (size_t)y * (size_t)mw;
             int cnt = 0;
@@ -371,13 +365,7 @@ static bool pyramid_match_dy(const uint8_t *anchor_rgb, const uint8_t *anchor_gr
 
 static double row_rgb_diff(const uint8_t *a, const uint8_t *b, int x0, int x1) {
     if (x1 <= x0) return 0.0;
-    uint64_t sum = 0;
-    for (int x = x0; x < x1; x++) {
-        int i = x * 3;
-        sum += (uint64_t)abs((int)a[i] - (int)b[i]);
-        sum += (uint64_t)abs((int)a[i + 1] - (int)b[i + 1]);
-        sum += (uint64_t)abs((int)a[i + 2] - (int)b[i + 2]);
-    }
+    uint64_t sum = simd_row_sad_u8(a + (size_t)x0 * 3u, b + (size_t)x0 * 3u, (x1 - x0) * 3);
     return (double)sum / (double)((size_t)(x1 - x0) * 3u);
 }
 
@@ -872,13 +860,7 @@ static void surface_to_rgb24(cairo_surface_t *surf, uint8_t *out_rgb) {
     int stride = cairo_image_surface_get_stride(surf);
     for (int y = 0; y < h; y++) {
         const uint32_t *row = (const uint32_t *)(data + (size_t)y * (size_t)stride);
-        uint8_t *d = out_rgb + (size_t)y * (size_t)w * 3u;
-        for (int x = 0; x < w; x++) {
-            uint32_t px = row[x];
-            d[x * 3] = (uint8_t)((px >> 16) & 0xFFu);
-            d[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFFu);
-            d[x * 3 + 2] = (uint8_t)(px & 0xFFu);
-        }
+        simd_bgra_to_rgb24(row, out_rgb + (size_t)y * (size_t)w * 3u, w);
     }
 }
 

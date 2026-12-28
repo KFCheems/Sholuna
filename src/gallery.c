@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -17,6 +18,8 @@ typedef struct {
     GtkWidget *ws_combo;
     char filter[128];
     bool only_starred;
+    uint64_t gen;
+    guint search_timer;
 } GalleryState;
 
 static GalleryState g_gal = {0};
@@ -24,6 +27,119 @@ static GalleryState g_gal = {0};
 static void gal_populate_history(void);
 static void gal_populate_pins(void);
 static void gal_populate_workspaces(void);
+
+/* ---- Async thumbnail pipeline: 128-slot LRU cache + persistent 4-thread pool ---- */
+typedef struct {
+    char *path;
+    int64_t mtime;
+    GdkPixbuf *pb;
+    uint64_t tick;
+} ThumbEntry;
+
+typedef struct {
+    char path[PATH_MAX];
+    int64_t mtime;
+    uint64_t gen;
+    GtkWidget *img;
+    GdkPixbuf *pb;
+} ThumbJob;
+
+#define THUMB_CACHE_SLOTS 128
+
+static ThumbEntry g_thumb_cache[THUMB_CACHE_SLOTS];
+static uint64_t g_thumb_tick = 0;
+static GMutex g_thumb_mu;
+static bool g_thumb_mu_init = false;
+static GThreadPool *g_thumb_pool = NULL;
+static uint64_t g_gal_gen_seq = 0;
+
+static void thumb_worker_fn(gpointer data, gpointer user_data);
+static gboolean on_thumb_ready_idle(gpointer d);
+
+static void thumb_cache_ensure(void) {
+    if (g_thumb_mu_init) return;
+    g_mutex_init(&g_thumb_mu);
+    g_thumb_mu_init = true;
+    GError *err = NULL;
+    g_thumb_pool = g_thread_pool_new(thumb_worker_fn, NULL, 4, FALSE, &err);
+    if (err) { g_error_free(err); g_thumb_pool = NULL; }
+}
+
+static GdkPixbuf *thumb_cache_lookup(const char *path, int64_t mtime) {
+    thumb_cache_ensure();
+    GdkPixbuf *out = NULL;
+    g_mutex_lock(&g_thumb_mu);
+    for (int i = 0; i < THUMB_CACHE_SLOTS; i++) {
+        if (g_thumb_cache[i].pb && g_thumb_cache[i].mtime == mtime &&
+            strcmp(g_thumb_cache[i].path, path) == 0) {
+            g_thumb_cache[i].tick = ++g_thumb_tick;
+            out = g_object_ref(g_thumb_cache[i].pb);
+            break;
+        }
+    }
+    g_mutex_unlock(&g_thumb_mu);
+    return out;
+}
+
+static void thumb_cache_put(const char *path, int64_t mtime, GdkPixbuf *pb) {
+    if (!pb) return;
+    thumb_cache_ensure();
+    g_mutex_lock(&g_thumb_mu);
+    int slot = -1;
+    for (int i = 0; i < THUMB_CACHE_SLOTS; i++) {
+        if (g_thumb_cache[i].pb && g_thumb_cache[i].mtime == mtime &&
+            strcmp(g_thumb_cache[i].path, path) == 0) { slot = i; break; }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < THUMB_CACHE_SLOTS; i++) {
+            if (!g_thumb_cache[i].pb) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (int i = 1; i < THUMB_CACHE_SLOTS; i++)
+            if (g_thumb_cache[i].tick < g_thumb_cache[slot].tick) slot = i;
+    }
+    if (g_thumb_cache[slot].pb) g_object_unref(g_thumb_cache[slot].pb);
+    free(g_thumb_cache[slot].path);
+    g_thumb_cache[slot].path = g_strdup(path);
+    g_thumb_cache[slot].mtime = mtime;
+    g_thumb_cache[slot].pb = g_object_ref(pb);
+    g_thumb_cache[slot].tick = ++g_thumb_tick;
+    g_mutex_unlock(&g_thumb_mu);
+}
+
+static void thumb_worker_fn(gpointer data, gpointer user_data) {
+    (void)user_data;
+    ThumbJob *job = (ThumbJob *)data;
+    if (!job) return;
+    g_mutex_lock(&g_thumb_mu);
+    bool current = (job->gen == g_gal_gen_seq);
+    g_mutex_unlock(&g_thumb_mu);
+    if (!current) {
+        g_object_unref(job->img);
+        free(job);
+        return;
+    }
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(job->path, 180, 108, TRUE, NULL);
+    if (pb) thumb_cache_put(job->path, job->mtime, pb);
+    job->pb = pb;
+    g_idle_add(on_thumb_ready_idle, job);
+}
+
+static gboolean on_thumb_ready_idle(gpointer d) {
+    ThumbJob *job = (ThumbJob *)d;
+    if (!job) return G_SOURCE_REMOVE;
+    if (g_gal.win && job->gen == g_gal.gen && job->img && GTK_IS_IMAGE(job->img) &&
+        gtk_widget_get_parent(job->img) != NULL) {
+        if (job->pb) gtk_image_set_from_pixbuf(GTK_IMAGE(job->img), job->pb);
+        else gtk_image_set_from_icon_name(GTK_IMAGE(job->img), "image-x-generic", GTK_ICON_SIZE_DIALOG);
+    }
+    if (job->pb) g_object_unref(job->pb);
+    if (job->img) g_object_unref(job->img);
+    free(job);
+    return G_SOURCE_REMOVE;
+}
 
 static void free_gstr_closure(gpointer data, GClosure *closure) {
     (void)closure;
@@ -100,14 +216,29 @@ static void add_history_card(const char *path, int w, int h, int64_t sz_bytes,
     gtk_container_set_border_width(GTK_CONTAINER(card), 6);
     gtk_style_context_add_class(gtk_widget_get_style_context(card), "sholuna-card");
 
+    int64_t mtime = 0;
+    struct stat st_file;
+    if (stat(path, &st_file) == 0) mtime = (int64_t)st_file.st_mtime;
+
     GtkWidget *img = NULL;
-    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, 180, 108, TRUE, NULL);
+    GdkPixbuf *pb = thumb_cache_lookup(path, mtime);
     if (pb) {
         img = gtk_image_new_from_pixbuf(pb);
         g_object_unref(pb);
     } else {
-        img = gtk_label_new("(SVG/PDF/视频预览)");
+        img = gtk_image_new();
         gtk_widget_set_size_request(img, 180, 108);
+        thumb_cache_ensure();
+        if (g_thumb_pool) {
+            ThumbJob *job = calloc(1, sizeof(ThumbJob));
+            if (job) {
+                snprintf(job->path, sizeof(job->path), "%s", path);
+                job->mtime = mtime;
+                job->gen = g_gal.gen;
+                job->img = g_object_ref(img);
+                g_thread_pool_push(g_thumb_pool, job, NULL);
+            }
+        }
     }
     gtk_box_pack_start(GTK_BOX(card), img, FALSE, FALSE, 0);
 
@@ -174,6 +305,10 @@ static void add_history_card(const char *path, int w, int h, int64_t sz_bytes,
 
 static void gal_populate_history(void) {
     if (!g_gal.flow) return;
+    thumb_cache_ensure();
+    g_mutex_lock(&g_thumb_mu);
+    g_gal.gen = ++g_gal_gen_seq;   /* invalidate in-flight thumbnail jobs from the previous list */
+    g_mutex_unlock(&g_thumb_mu);
     GList *ch = gtk_container_get_children(GTK_CONTAINER(g_gal.flow));
     for (GList *it = ch; it; it = it->next) gtk_widget_destroy(GTK_WIDGET(it->data));
     g_list_free(ch);
@@ -287,10 +422,18 @@ static void gal_populate_pins(void) {
     gtk_widget_show_all(g_gal.pin_list_box);
 }
 
+static gboolean on_search_debounce_cb(gpointer d) {
+    (void)d;
+    g_gal.search_timer = 0;
+    gal_populate_history();
+    return G_SOURCE_REMOVE;
+}
+
 static void on_search_changed(GtkSearchEntry *se, gpointer d) {
     (void)d;
     snprintf(g_gal.filter, sizeof(g_gal.filter), "%s", gtk_entry_get_text(GTK_ENTRY(se)));
-    gal_populate_history();
+    if (g_gal.search_timer) { g_source_remove(g_gal.search_timer); g_gal.search_timer = 0; }
+    g_gal.search_timer = g_timeout_add(80, on_search_debounce_cb, NULL);
 }
 static void on_star_filter(GtkToggleButton *tb, gpointer d) {
     (void)d; g_gal.only_starred = gtk_toggle_button_get_active(tb); gal_populate_history();
@@ -303,7 +446,15 @@ static void on_gal_reindex(GtkButton *b, gpointer d) {
 static void on_gal_refresh(GtkButton *b, gpointer d) {
     (void)b; (void)d; history_scan_existing(); gal_populate_history(); gal_populate_pins(); gal_populate_workspaces();
 }
-static void on_gal_destroy(GtkWidget *w, gpointer d) { (void)w; (void)d; memset(&g_gal, 0, sizeof(g_gal)); }
+static void on_gal_destroy(GtkWidget *w, gpointer d) {
+    (void)w; (void)d;
+    if (g_gal.search_timer) { g_source_remove(g_gal.search_timer); g_gal.search_timer = 0; }
+    thumb_cache_ensure();
+    g_mutex_lock(&g_thumb_mu);
+    g_gal_gen_seq++;   /* abandon every in-flight thumbnail decode */
+    g_mutex_unlock(&g_thumb_mu);
+    memset(&g_gal, 0, sizeof(g_gal));
+}
 static gboolean on_gal_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
     (void)d; if (ev->keyval == GDK_KEY_Escape) { gtk_widget_destroy(w); return TRUE; } return FALSE;
 }

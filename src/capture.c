@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <malloc.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +17,71 @@
 static Display *g_xdisp = NULL;
 static volatile int g_xerr_flag = 0;
 
+static pthread_mutex_t g_shm_mu = PTHREAD_MUTEX_INITIALIZER;
+static XShmSegmentInfo g_shm_cache = {0};
+static Display *g_shm_dpy = NULL;
+static size_t g_shm_cap = 0;
+static bool g_shm_attached = false;
+static bool g_shm_atexit_set = false;
+static guint g_shm_idle_timer = 0;
+static gint64 g_shm_last_use_us = 0;
+
 static int safe_xerror_handler(Display *d, XErrorEvent *e) {
+    (void)d; (void)e;
     g_xerr_flag = 1;
     return 0;
+}
+
+static void shm_detach_locked(void) {
+    if (g_shm_attached && g_shm_dpy) {
+        XErrorHandler old_h = XSetErrorHandler(safe_xerror_handler);
+        g_xerr_flag = 0;
+        XShmDetach(g_shm_dpy, &g_shm_cache);
+        XSync(g_shm_dpy, False);
+        XSetErrorHandler(old_h);
+    }
+    if (g_shm_cache.shmaddr && g_shm_cache.shmaddr != (char *)-1) {
+        shmdt(g_shm_cache.shmaddr);
+    }
+    if (g_shm_cache.shmid >= 0 && g_shm_attached == false && g_shm_cap > 0) {
+        shmctl(g_shm_cache.shmid, IPC_RMID, NULL);
+    }
+    memset(&g_shm_cache, 0, sizeof(g_shm_cache));
+    g_shm_cache.shmid = -1;
+    g_shm_cache.shmaddr = (char *)-1;
+    g_shm_dpy = NULL;
+    g_shm_cap = 0;
+    g_shm_attached = false;
+}
+
+static gboolean shm_idle_release_cb(gpointer d) {
+    (void)d;
+    pthread_mutex_lock(&g_shm_mu);
+    if (!g_shm_attached) {
+        g_shm_idle_timer = 0;
+        pthread_mutex_unlock(&g_shm_mu);
+        return G_SOURCE_REMOVE;
+    }
+    gint64 idle_us = g_get_monotonic_time() - g_shm_last_use_us;
+    if (idle_us < 4500000) {
+        pthread_mutex_unlock(&g_shm_mu);
+        return G_SOURCE_CONTINUE;
+    }
+    shm_detach_locked();
+    g_shm_idle_timer = 0;
+    pthread_mutex_unlock(&g_shm_mu);
+    malloc_trim(0);
+    return G_SOURCE_REMOVE;
+}
+
+void capture_cleanup_shm(void) {
+    pthread_mutex_lock(&g_shm_mu);
+    if (g_shm_idle_timer) {
+        g_source_remove(g_shm_idle_timer);
+        g_shm_idle_timer = 0;
+    }
+    shm_detach_locked();
+    pthread_mutex_unlock(&g_shm_mu);
 }
 
 Display *capture_xdisplay(void) {
@@ -59,14 +122,8 @@ static cairo_surface_t *ximage_to_cairo_rgb24(XImage *img, int w, int h) {
                       img->blue_mask == 0x0000FFUL);
 
     if (fast_bgrx) {
-        for (int y = 0; y < h; y++) {
-            const uint8_t *src = (const uint8_t *)img->data + (size_t)y * (size_t)img->bytes_per_line;
-            uint32_t *dst = (uint32_t *)(dst_base + (size_t)y * (size_t)dst_stride);
-            memcpy(dst, src, (size_t)w * 4);
-            for (int x = 0; x < w; x++) {
-                dst[x] |= 0xFF000000U;
-            }
-        }
+        simd_bgrx_to_rgb24_opaque((const uint8_t *)img->data, dst_base, w, h,
+                                  img->bytes_per_line, dst_stride);
     } else {
         int rs, gs, bs;
         uint32_t rm = mask_shift_and_bits(img->red_mask, &rs);
@@ -108,45 +165,79 @@ cairo_surface_t *capture_region_shm(int x, int y, int w, int h) {
     g_xerr_flag = 0;
 
     if (XShmQueryExtension(dpy)) {
-        XShmSegmentInfo shminfo;
-        memset(&shminfo, 0, sizeof(shminfo));
-        shminfo.shmid = -1;
-        shminfo.shmaddr = (char *)-1;
-
         Visual *vis = DefaultVisual(dpy, scr);
         int depth = DefaultDepth(dpy, scr);
-        XImage *img = XShmCreateImage(dpy, vis, (unsigned int)depth, ZPixmap,
-                                      NULL, &shminfo, (unsigned int)w, (unsigned int)h);
-        if (img) {
-            size_t sz = (size_t)img->bytes_per_line * (size_t)img->height;
-            shminfo.shmid = shmget(IPC_PRIVATE, sz, IPC_CREAT | 0600);
-            if (shminfo.shmid >= 0) {
-                shminfo.shmaddr = (char *)shmat(shminfo.shmid, NULL, 0);
-                if (shminfo.shmaddr != (char *)-1) {
-                    img->data = shminfo.shmaddr;
-                    shminfo.readOnly = False;
-                    if (XShmAttach(dpy, &shminfo)) {
-                        XSync(dpy, False);
-                        /* Mark for removal immediately so kernel cleans up even on crash */
-                        shmctl(shminfo.shmid, IPC_RMID, NULL);
-                        shminfo.shmid = -1;
-
-                        if (!g_xerr_flag && XShmGetImage(dpy, root, img, x, y, AllPlanes)) {
-                            XSync(dpy, False);
-                            if (!g_xerr_flag) {
-                                surf = ximage_to_cairo_rgb24(img, w, h);
-                            }
-                        }
-                        XShmDetach(dpy, &shminfo);
-                        XSync(dpy, False);
-                    }
-                    shmdt(shminfo.shmaddr);
-                }
-                if (shminfo.shmid >= 0) shmctl(shminfo.shmid, IPC_RMID, NULL);
-            }
-            img->data = NULL;
-            XDestroyImage(img);
+        pthread_mutex_lock(&g_shm_mu);
+        if (!g_shm_atexit_set) {
+            g_shm_atexit_set = true;
+            atexit(capture_cleanup_shm);
         }
+        size_t need = (size_t)sw * (size_t)sh * 4u;
+        size_t req = (size_t)w * (size_t)h * 4u;
+        if (req > need) need = req;
+
+        if (!g_shm_attached || g_shm_dpy != dpy || g_shm_cap < req) {
+            shm_detach_locked();
+            /* Allocate full-screen sized segment so any region size reuses 1 attach */
+            XImage *probe = XShmCreateImage(dpy, vis, (unsigned int)depth, ZPixmap,
+                                            NULL, &g_shm_cache, (unsigned int)sw, (unsigned int)sh);
+            size_t alloc_sz = need;
+            if (probe) {
+                size_t psz = (size_t)probe->bytes_per_line * (size_t)probe->height;
+                if (psz > alloc_sz) alloc_sz = psz;
+                probe->data = NULL;
+                XDestroyImage(probe);
+            }
+            g_shm_cache.shmid = shmget(IPC_PRIVATE, alloc_sz, IPC_CREAT | 0600);
+            if (g_shm_cache.shmid >= 0) {
+                g_shm_cache.shmaddr = (char *)shmat(g_shm_cache.shmid, NULL, 0);
+                if (g_shm_cache.shmaddr != (char *)-1) {
+                    g_shm_cache.readOnly = False;
+                    if (XShmAttach(dpy, &g_shm_cache)) {
+                        XSync(dpy, False);
+                        /* Mark for kernel cleanup immediately so even crash leaks zero SHM */
+                        shmctl(g_shm_cache.shmid, IPC_RMID, NULL);
+                        g_shm_cache.shmid = -1;
+                        if (!g_xerr_flag) {
+                            g_shm_dpy = dpy;
+                            g_shm_cap = alloc_sz;
+                            g_shm_attached = true;
+                        } else {
+                            shm_detach_locked();
+                        }
+                    } else {
+                        shmctl(g_shm_cache.shmid, IPC_RMID, NULL);
+                        g_shm_cache.shmid = -1;
+                        shmdt(g_shm_cache.shmaddr);
+                        g_shm_cache.shmaddr = (char *)-1;
+                    }
+                } else {
+                    shmctl(g_shm_cache.shmid, IPC_RMID, NULL);
+                    g_shm_cache.shmid = -1;
+                }
+            }
+        }
+
+        if (g_shm_attached && g_shm_dpy == dpy) {
+            XImage *img = XShmCreateImage(dpy, vis, (unsigned int)depth, ZPixmap,
+                                          g_shm_cache.shmaddr, &g_shm_cache,
+                                          (unsigned int)w, (unsigned int)h);
+            if (img) {
+                size_t imgsz = (size_t)img->bytes_per_line * (size_t)img->height;
+                if (imgsz <= g_shm_cap) {
+                    if (!g_xerr_flag && XShmGetImage(dpy, root, img, x, y, AllPlanes) && !g_xerr_flag) {
+                        surf = ximage_to_cairo_rgb24(img, w, h);
+                    }
+                }
+                img->data = NULL;
+                XDestroyImage(img);
+            }
+            g_shm_last_use_us = g_get_monotonic_time();
+            if (!g_app.headless_mode && g_shm_idle_timer == 0) {
+                g_shm_idle_timer = g_timeout_add_seconds(5, shm_idle_release_cb, NULL);
+            }
+        }
+        pthread_mutex_unlock(&g_shm_mu);
     }
 
     if (!surf) {
@@ -303,14 +394,20 @@ void capture_list_window_rects(WinRectList *list) {
     Window root = RootWindow(dpy, scr);
     Rect bounds = {0, 0, DisplayWidth(dpy, scr), DisplayHeight(dpy, scr)};
 
-    Atom atom_stack = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
-    Atom atom_state = XInternAtom(dpy, "_NET_WM_STATE", False);
-    Atom atom_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
-    Atom atom_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
-    Atom atom_desktop = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
-    Atom atom_extents = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
-    Atom atom_cur_desk = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
-    Atom atom_win_desk = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
+    static Display *s_atom_dpy = NULL;
+    static Atom atom_stack = None, atom_state = None, atom_hidden = None, atom_type = None;
+    static Atom atom_desktop = None, atom_extents = None, atom_cur_desk = None, atom_win_desk = None;
+    if (s_atom_dpy != dpy) {
+        s_atom_dpy = dpy;
+        atom_stack = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
+        atom_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+        atom_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
+        atom_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+        atom_desktop = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
+        atom_extents = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
+        atom_cur_desk = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+        atom_win_desk = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
+    }
 
     XErrorHandler old_handler = XSetErrorHandler(safe_xerror_handler);
 
@@ -527,9 +624,9 @@ static gpointer snap_thread_fn(gpointer d) {
 
 void snapshot_push_surface_async(cairo_surface_t *s) {
     if (!s) return;
-    cairo_surface_t *copy = surface_clone_rgb24(s);
-    if (!copy) return;
-    GThread *th = g_thread_new("snap-save", snap_thread_fn, copy);
+    cairo_surface_flush(s);
+    cairo_surface_t *ref = cairo_surface_reference(s);
+    GThread *th = g_thread_new("snap-save", snap_thread_fn, ref);
     g_thread_unref(th);
 }
 

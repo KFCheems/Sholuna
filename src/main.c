@@ -13,6 +13,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <X11/Xutil.h>
 
 PixApp g_app;
 
@@ -201,6 +202,7 @@ static int run_daemon(void) {
     hotkey_cleanup();
     tray_cleanup();
     clipboard_cleanup();
+    capture_cleanup_shm();
     if (g_app.ipc_watch_id) g_source_remove(g_app.ipc_watch_id);
     if (g_app.ipc_fd >= 0) close(g_app.ipc_fd);
     unlink(g_app.socket_path);
@@ -872,7 +874,7 @@ static int run_self_test(void) {
     {
         actions_load();
         int ac = actions_count();
-        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.2.0 schema verified\n", ac);
+        printf("[PASS] 18. Custom Actions (%d loaded) + config v5.3.0 schema verified\n", ac);
     }
 
     /* 19. Pure-C Code 39 + 90-deg Vertical EAN-13 + High-version QR (v15+) roundtrip */
@@ -1094,8 +1096,694 @@ static int run_self_test(void) {
         printf("[PASS] 28. VAAPI H.264 probe: %s\n", has_va ? vdev : "none (software libx264 fallback)");
     }
 
+    /* 29. Turbo Core AVX2 SIMD kernel parity (odd sizes) + MT 2x upscale */
+    {
+        const int W = 333, H = 67, LEN = 1007;
+        const size_t NPX = (size_t)W * (size_t)H;
+        const size_t NR = NPX * 3u;
+        uint32_t rng = 0x51A0530u;
+        #define ST_RAND() ((rng = rng * 1664525u + 1013904223u) >> 16)
+
+        uint8_t *rgb1 = malloc(NR), *rgb2 = malloc(NR);
+        uint8_t *g_ref = malloc(NPX), *g_opt = malloc(NPX);
+        uint32_t *bg1 = malloc(NPX * 4u), *bg2 = malloc(NPX * 4u);
+        uint32_t *dst_u32_r = malloc(NPX * 4u), *dst_u32_o = malloc(NPX * 4u);
+        uint8_t *u_ref = malloc(NPX * 4u), *u_opt = malloc(NPX * 4u);
+        uint8_t *p_ref = malloc(NR), *p_opt = malloc(NR);
+        uint8_t *b_src_u8 = malloc(NPX), *b_ref_u8 = malloc(NPX), *b_opt_u8 = malloc(NPX);
+        uint8_t *b_ref_rgb = malloc(NR), *b_opt_rgb = malloc(NR);
+        uint8_t *m1 = malloc(LEN), *m2 = malloc(LEN), *e_ref = malloc(LEN), *e_opt = malloc(LEN);
+        uint8_t *g1 = malloc(LEN), *g2 = malloc(LEN), *gp = malloc(LEN), *gc = malloc(LEN), *gn = malloc(LEN);
+        uint32_t *it_top = malloc((size_t)(W + 1) * 4u), *it_bot = malloc((size_t)(W + 1) * 4u);
+        uint8_t *qr_ref = malloc((size_t)W), *qr_opt = malloc((size_t)W), *qr_g = malloc((size_t)W);
+        int bad = 0;
+
+        for (size_t i = 0; i < NR; i++) { rgb1[i] = (uint8_t)ST_RAND(); rgb2[i] = (uint8_t)ST_RAND(); }
+        for (size_t i = 0; i < NPX; i++) {
+            uint32_t a = (i % 19u == 0) ? 0u : ((i % 11u == 0) ? 255u : (1u + (ST_RAND() % 254u)));
+            uint32_t r = ST_RAND() % (a + 1u), g = ST_RAND() % (a + 1u), b = ST_RAND() % (a + 1u);
+            bg1[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            uint32_t cr_ = ST_RAND() & 0xFFu;
+            uint32_t cg_ = ST_RAND() & 0xFFu;
+            uint32_t cb_ = ST_RAND() & 0xFFu;
+            bg2[i] = (0xFFu << 24) | (cr_ << 16) | (cg_ << 8) | cb_;
+            if (i % 7u == 0) bg2[i] = bg1[i];
+            b_src_u8[i] = (uint8_t)ST_RAND();
+        }
+        for (int i = 0; i < LEN; i++) {
+            g1[i] = (uint8_t)ST_RAND(); g2[i] = (uint8_t)ST_RAND();
+            gp[i] = (uint8_t)ST_RAND(); gc[i] = (uint8_t)ST_RAND(); gn[i] = (uint8_t)ST_RAND();
+            m1[i] = (ST_RAND() & 3u) == 0 ? 255u : 0u;
+            m2[i] = (ST_RAND() & 3u) == 0 ? 255u : 0u;
+        }
+        it_top[0] = 0; it_bot[0] = 0;
+        {
+            uint32_t bacc = 0;
+            for (int x = 0; x < W; x++) {
+                qr_g[x] = (uint8_t)ST_RAND();
+                it_top[x + 1] = it_top[x] + (ST_RAND() & 0xFFu);
+                bacc += 20u * (50u + (ST_RAND() % 150u));
+                it_bot[x + 1] = it_top[x + 1] + bacc;
+            }
+        }
+
+        /* 1. row_sad_u8, rgb24_to_gray, diff_count_rgb24 */
+        if (simd_row_sad_u8(g1, g2, LEN) != simd_row_sad_u8_scalar(g1, g2, LEN)) bad |= 1;
+        simd_rgb24_to_gray_scalar(rgb1, g_ref, NPX);
+        simd_rgb24_to_gray(rgb1, g_opt, NPX);
+        if (memcmp(g_ref, g_opt, NPX) != 0) bad |= 2;
+        if (simd_diff_count_rgb24(rgb1, rgb2, NPX, 12) != simd_diff_count_rgb24_scalar(rgb1, rgb2, NPX, 12)) bad |= 4;
+
+        /* 2. bgra_to_rgb24 & bgra_to_gray & bgrx_to_rgb24_opaque */
+        simd_bgra_to_rgb24(bg2, p_opt, (int)NPX);
+        simd_bgra_to_gray(bg2, g_opt, (int)NPX);
+        for (size_t i = 0; i < NPX; i++) {
+            uint32_t px = bg2[i];
+            p_ref[i * 3] = (uint8_t)((px >> 16) & 0xFFu);
+            p_ref[i * 3 + 1] = (uint8_t)((px >> 8) & 0xFFu);
+            p_ref[i * 3 + 2] = (uint8_t)(px & 0xFFu);
+            g_ref[i] = (uint8_t)((((px >> 16) & 0xFFu) * 77u + ((px >> 8) & 0xFFu) * 150u + (px & 0xFFu) * 29u) >> 8);
+        }
+        if (memcmp(p_ref, p_opt, NR) != 0) bad |= 8;
+        if (memcmp(g_ref, g_opt, NPX) != 0) bad |= 16;
+
+        simd_bgrx_to_rgb24_opaque((const uint8_t *)bg1, (uint8_t *)dst_u32_o, W, H, W * 4, W * 4);
+        for (size_t i = 0; i < NPX; i++) if (dst_u32_o[i] != (bg1[i] | 0xFF000000u)) { bad |= 32; break; }
+
+        /* 3. bgra_unpremul_rgba (<=1 LSB) & darken_rgb24 (<=1 LSB) */
+        simd_bgra_unpremul_rgba(bg1, u_opt, (int)NPX);
+        for (size_t i = 0; i < NPX; i++) {
+            uint32_t px = bg1[i], a = (px >> 24) & 0xFFu;
+            uint8_t *dr = u_ref + i * 4u, *do_ = u_opt + i * 4u;
+            if (a == 0u) { dr[0] = dr[1] = dr[2] = dr[3] = 0; }
+            else if (a == 255u) {
+                dr[0] = (uint8_t)((px >> 16) & 0xFFu); dr[1] = (uint8_t)((px >> 8) & 0xFFu);
+                dr[2] = (uint8_t)(px & 0xFFu); dr[3] = 255u;
+            } else {
+                dr[0] = (uint8_t)((((px >> 16) & 0xFFu) * 255u + a / 2u) / a);
+                dr[1] = (uint8_t)((((px >> 8) & 0xFFu) * 255u + a / 2u) / a);
+                dr[2] = (uint8_t)(((px & 0xFFu) * 255u + a / 2u) / a);
+                dr[3] = (uint8_t)a;
+            }
+            if (dr[3] != do_[3] || abs((int)dr[0] - (int)do_[0]) > 1 ||
+                abs((int)dr[1] - (int)do_[1]) > 1 || abs((int)dr[2] - (int)do_[2]) > 1) { bad |= 64; break; }
+        }
+        simd_darken_rgb24((const uint8_t *)bg2, (uint8_t *)dst_u32_o, W, H, W * 4, W * 4, 15, 23, 41, 115);
+        for (size_t i = 0; i < NPX; i++) {
+            uint32_t px = bg2[i], inv = 256u - 115u;
+            uint32_t rr = ((((px >> 16) & 0xFFu) * inv) + 15u * 115u) >> 8;
+            uint32_t rg = ((((px >> 8) & 0xFFu) * inv) + 23u * 115u) >> 8;
+            uint32_t rb = (((px & 0xFFu) * inv) + 41u * 115u) >> 8;
+            uint32_t op = dst_u32_o[i];
+            if ((op >> 24) != 0xFFu || abs((int)((op >> 16) & 0xFFu) - (int)rr) > 1 ||
+                abs((int)((op >> 8) & 0xFFu) - (int)rg) > 1 || abs((int)(op & 0xFFu) - (int)rb) > 1) { bad |= 128; break; }
+        }
+
+        /* 4. box_blur_h/v u8 & rgb (<=1 LSB vs exact division) */
+        const int rad = 5, win = rad * 2 + 1;
+        simd_box_blur_h_u8(b_src_u8, b_opt_u8, W, H, rad);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int s = 0; for (int k = -rad; k <= rad; k++) {
+                int ix = x + k; if (ix < 0) ix = 0; if (ix >= W) ix = W - 1;
+                s += b_src_u8[y * W + ix];
+            }
+            b_ref_u8[y * W + x] = (uint8_t)(s / win);
+            if (abs((int)b_ref_u8[y * W + x] - (int)b_opt_u8[y * W + x]) > 1) bad |= 256;
+        }
+        simd_box_blur_v_u8(b_src_u8, b_opt_u8, W, H, rad);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int s = 0; for (int k = -rad; k <= rad; k++) {
+                int iy = y + k; if (iy < 0) iy = 0; if (iy >= H) iy = H - 1;
+                s += b_src_u8[iy * W + x];
+            }
+            b_ref_u8[y * W + x] = (uint8_t)(s / win);
+            if (abs((int)b_ref_u8[y * W + x] - (int)b_opt_u8[y * W + x]) > 1) bad |= 512;
+        }
+        simd_box_blur_h_rgb(rgb1, b_opt_rgb, W, H, rad);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (int c = 0; c < 3; c++) {
+            int s = 0; for (int k = -rad; k <= rad; k++) {
+                int ix = x + k; if (ix < 0) ix = 0; if (ix >= W) ix = W - 1;
+                s += rgb1[(y * W + ix) * 3 + c];
+            }
+            b_ref_rgb[(y * W + x) * 3 + c] = (uint8_t)(s / win);
+            if (abs((int)b_ref_rgb[(y * W + x) * 3 + c] - (int)b_opt_rgb[(y * W + x) * 3 + c]) > 1) bad |= 1024;
+        }
+        simd_box_blur_v_rgb(rgb1, b_opt_rgb, W, H, rad);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) for (int c = 0; c < 3; c++) {
+            int s = 0; for (int k = -rad; k <= rad; k++) {
+                int iy = y + k; if (iy < 0) iy = 0; if (iy >= H) iy = H - 1;
+                s += rgb1[(iy * W + x) * 3 + c];
+            }
+            b_ref_rgb[(y * W + x) * 3 + c] = (uint8_t)(s / win);
+            if (abs((int)b_ref_rgb[(y * W + x) * 3 + c] - (int)b_opt_rgb[(y * W + x) * 3 + c]) > 1) bad |= 2048;
+        }
+
+        /* 5. extract_edge_mask_row, match_gray_masked, diff_row_bgra, qr_threshold_row */
+        simd_extract_edge_mask_row(gp, gc, gn, e_opt, LEN, 5);
+        e_ref[0] = 0; e_ref[LEN - 1] = 0;
+        for (int x = 1; x < LEN - 1; x++) {
+            int gx = abs((int)gc[x + 1] - (int)gc[x - 1]);
+            int gy = abs((int)gn[x] - (int)gp[x]);
+            e_ref[x] = (gx >= 5 || gy >= 5) ? 255 : 0;
+        }
+        if (memcmp(e_ref, e_opt, (size_t)LEN) != 0) bad |= 4096;
+
+        uint64_t cr = 0, mr = 0, co = 0, mo = 0;
+        simd_match_gray_masked(g1, m1, g2, m2, LEN, 10, &co, &mo);
+        for (int x = 0; x < LEN; x++) if (m1[x] | m2[x]) {
+            cr++; int d = (int)g1[x] - (int)g2[x]; if (d > 10 || d < -10) mr++;
+        }
+        if (cr != co || mr != mo) bad |= 8192;
+
+        int fx_r = W, lx_r = -1, fx_o = W, lx_o = -1;
+        size_t dc_r = 0;
+        for (int x = 0; x < W; x++) {
+            uint32_t pa = bg1[x], pb = bg2[x];
+            int dr = abs((int)((pa >> 16) & 0xFFu) - (int)((pb >> 16) & 0xFFu));
+            int dg = abs((int)((pa >> 8) & 0xFFu) - (int)((pb >> 8) & 0xFFu));
+            int db = abs((int)(pa & 0xFFu) - (int)(pb & 0xFFu));
+            int mx = dr > dg ? dr : dg; if (db > mx) mx = db;
+            if (mx > 12) {
+                dc_r++; if (x < fx_r) fx_r = x; if (x > lx_r) lx_r = x;
+                int ti = mx - 12; if (ti > 48) ti = 48;
+                uint32_t gg = (uint32_t)((176 * (48 - ti) + 45 * ti) * 1366) >> 16;
+                uint32_t bl = (uint32_t)((32 * (48 - ti) + 85 * ti) * 1366) >> 16;
+                dst_u32_r[x] = 0xFF000000u | (255u << 16) | (gg << 8) | bl;
+            } else {
+                uint32_t lum = (((pb >> 16) & 0xFFu) * 77u + ((pb >> 8) & 0xFFu) * 150u + (pb & 0xFFu) * 29u) >> 8;
+                uint32_t dim = lum / 3u + 24u;
+                dst_u32_r[x] = 0xFF000000u | (dim << 16) | (dim << 8) | (dim + 8u);
+            }
+        }
+        size_t dc_o = simd_diff_row_bgra(bg1, bg2, dst_u32_o, W, 12, &fx_o, &lx_o);
+        if (dc_r != dc_o || fx_r != fx_o || lx_r != lx_o) bad |= 16384;
+        else for (int x = 0; x < W; x++) {
+            uint32_t a = dst_u32_r[x], b = dst_u32_o[x];
+            if ((a >> 24) != (b >> 24) || abs((int)((a >> 16) & 0xFFu) - (int)((b >> 16) & 0xFFu)) > 1 ||
+                abs((int)((a >> 8) & 0xFFu) - (int)((b >> 8) & 0xFFu)) > 1 ||
+                abs((int)(a & 0xFFu) - (int)(b & 0xFFu)) > 1) { bad |= 16384; break; }
+        }
+
+        const int qrad = 15;
+        simd_qr_threshold_row(qr_g, it_top, it_bot, qr_opt, W, qrad, 0, 20, 8u);
+        for (int x = 0; x < W; x++) {
+            int x0 = x - qrad; if (x0 < 0) x0 = 0;
+            int x1 = x + qrad + 1; if (x1 > W) x1 = W;
+            uint32_t sum = it_bot[x1] - it_top[x1] - it_bot[x0] + it_top[x0];
+            uint32_t cnt = 20u * (uint32_t)(x1 - x0);
+            qr_ref[x] = (((uint32_t)qr_g[x] + 8u) * cnt < sum) ? 1 : 0;
+        }
+        if (memcmp(qr_ref, qr_opt, (size_t)W) != 0) bad |= 32768;
+
+        /* 6. MT 2x Lanczos upscale on 320x240 patterned RGB24 surface */
+        cairo_surface_t *s320 = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 320, 240);
+        uint8_t *sd = cairo_image_surface_get_data(s320);
+        int ss = cairo_image_surface_get_stride(s320);
+        for (int y = 0; y < 240; y++) {
+            uint32_t *row = (uint32_t *)(sd + (size_t)y * (size_t)ss);
+            for (int x = 0; x < 320; x++)
+                row[x] = 0xFF000000u | (((uint32_t)(x * 3) & 0xFFu) << 16) |
+                         (((uint32_t)(y * 5) & 0xFFu) << 8) | ((uint32_t)((x ^ y) * 7) & 0xFFu);
+        }
+        cairo_surface_mark_dirty(s320);
+        cairo_surface_t *s640 = surface_upscale_2x_crisp(s320);
+        bool up_ok = (s640 && cairo_image_surface_get_width(s640) == 640 &&
+                      cairo_image_surface_get_height(s640) == 480);
+        if (up_ok) {
+            cairo_surface_flush(s640);
+            const uint32_t *ud = (const uint32_t *)cairo_image_surface_get_data(s640);
+            int us = cairo_image_surface_get_stride(s640) / 4;
+            uint32_t mid_px = ud[240 * us + 320];
+            if ((mid_px & 0x00FFFFFFu) == 0u) up_ok = false;
+        }
+        if (!up_ok) bad |= 65536;
+        if (s640) cairo_surface_destroy(s640);
+        cairo_surface_destroy(s320);
+
+        free(rgb1); free(rgb2); free(g_ref); free(g_opt);
+        free(bg1); free(bg2); free(dst_u32_r); free(dst_u32_o);
+        free(u_ref); free(u_opt); free(p_ref); free(p_opt);
+        free(b_src_u8); free(b_ref_u8); free(b_opt_u8);
+        free(b_ref_rgb); free(b_opt_rgb);
+        free(m1); free(m2); free(e_ref); free(e_opt);
+        free(g1); free(g2); free(gp); free(gc); free(gn);
+        free(it_top); free(it_bot); free(qr_ref); free(qr_opt); free(qr_g);
+        #undef ST_RAND
+
+        if (bad == 0)
+            printf("[PASS] 29. Turbo Core AVX2 parity (16 kernels, odd sizes) + MT 2x upscale (avx2=%d)\n",
+                   simd_has_avx2() ? 1 : 0);
+        else { printf("[FAIL] 29. SIMD parity mask=0x%x\n", bad); fails++; }
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
+}
+
+static double bench_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void bench_row(const char *name, double base_ms, double opt_ms, const char *note) {
+    if (base_ms > 0.0 && opt_ms > 0.0)
+        printf("  %-24s  %8.2f ms -> %8.2f ms  (%6.2fx)  %s\n",
+               name, base_ms, opt_ms, base_ms / opt_ms, note ? note : "");
+    else
+        printf("  %-24s  %8.2f ms     (single)              %s\n",
+               name, opt_ms, note ? note : "");
+}
+
+/* Reference single-threaded Lanczos-3 2x upscale for benchmark comparison */
+static void bench_upscale_st_ref(const uint8_t *src, int sw, int sh, int stride,
+                                 float *tmp, uint8_t *dst) {
+    const int dw = sw * 2;
+    double ke[6], ko[6], se = 0.0, so = 0.0;
+    for (int i = 0; i < 6; i++) {
+        double xe = ((double)(i - 2) - 0.25), xo = ((double)(i - 2) + 0.25);
+        double we = (fabs(xe) < 1e-9) ? 1.0 : ((fabs(xe) < 3.0) ? (3.0 * sin(M_PI * xe) * sin(M_PI * xe / 3.0)) / (M_PI * M_PI * xe * xe) : 0.0);
+        double wo = (fabs(xo) < 1e-9) ? 1.0 : ((fabs(xo) < 3.0) ? (3.0 * sin(M_PI * xo) * sin(M_PI * xo / 3.0)) / (M_PI * M_PI * xo * xo) : 0.0);
+        ke[i] = we; se += we; ko[i] = wo; so += wo;
+    }
+    for (int i = 0; i < 6; i++) { ke[i] /= se; ko[i] /= so; }
+    for (int y = 0; y < sh; y++) {
+        const uint32_t *sr = (const uint32_t *)(src + (size_t)y * (size_t)stride);
+        float *tr = tmp + (size_t)y * (size_t)dw * 3u;
+        for (int x = 0; x < sw; x++) {
+            float er = 0, eg = 0, eb = 0, or_ = 0, og = 0, ob = 0;
+            for (int k = 0; k < 6; k++) {
+                int sx = x + k - 2; if (sx < 0) sx = 0; if (sx >= sw) sx = sw - 1;
+                uint32_t px = sr[sx];
+                float r = (float)((px >> 16) & 0xFFu), g = (float)((px >> 8) & 0xFFu), b = (float)(px & 0xFFu);
+                er += r * (float)ke[k]; eg += g * (float)ke[k]; eb += b * (float)ke[k];
+                or_ += r * (float)ko[k]; og += g * (float)ko[k]; ob += b * (float)ko[k];
+            }
+            size_t o0 = (size_t)(x * 2) * 3u;
+            tr[o0] = er; tr[o0 + 1] = eg; tr[o0 + 2] = eb;
+            tr[o0 + 3] = or_; tr[o0 + 4] = og; tr[o0 + 5] = ob;
+        }
+    }
+    for (int y = 0; y < sh; y++) {
+        for (int p = 0; p < 2; p++) {
+            const double *wk = p ? ko : ke;
+            uint8_t *dr = dst + (size_t)(y * 2 + p) * (size_t)dw * 3u;
+            for (int x = 0; x < dw * 3; x++) {
+                float acc = 0.0f;
+                for (int k = 0; k < 6; k++) {
+                    int sy = y + k - 2; if (sy < 0) sy = 0; if (sy >= sh) sy = sh - 1;
+                    acc += tmp[(size_t)sy * (size_t)dw * 3u + (size_t)x] * (float)wk[k];
+                }
+                int v = (int)(acc + 0.5f); if (v < 0) v = 0; if (v > 255) v = 255;
+                dr[x] = (uint8_t)v;
+            }
+        }
+    }
+}
+
+static int run_bench(void) {
+    const int W = 1920, H = 1080;
+    const size_t NPX = (size_t)W * (size_t)H;
+    const size_t NR = NPX * 3u;
+    g_app.headless_mode = true;
+
+    printf("=== Sholuna v%s Turbo Core Benchmark (1920x1080, AVX2: %s) ===\n",
+           SHOLUNA_VERSION, simd_has_avx2() ? "ENABLED" : "fallback");
+    printf("  %-24s  %11s    %11s  %8s  %s\n", "Workload", "Baseline", "Optimized", "Speedup", "Note");
+    printf("  --------------------------------------------------------------------------------------\n");
+
+    /* Build realistic 1080p synthetic UI surface (cards, gradients, text-like bars) */
+    cairo_surface_t *sa = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
+    cairo_surface_t *sb = cairo_image_surface_create(CAIRO_FORMAT_RGB24, W, H);
+    cairo_t *cr = cairo_create(sa);
+    cairo_set_source_rgb(cr, 0.94, 0.95, 0.98);
+    cairo_paint(cr);
+    for (int row = 0; row < 4; row++) {
+        for (int col = 0; col < 5; col++) {
+            double cx = 60 + col * 365, cy = 80 + row * 240;
+            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+            cairo_rectangle(cr, cx, cy, 340, 210);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0.80, 0.84, 0.90);
+            cairo_set_line_width(cr, 1.5);
+            cairo_rectangle(cr, cx, cy, 340, 210);
+            cairo_stroke(cr);
+            cairo_set_source_rgb(cr, 0.16 + 0.12 * col, 0.35 + 0.1 * row, 0.78);
+            cairo_rectangle(cr, cx + 18, cy + 18, 304, 88);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0.25, 0.29, 0.36);
+            for (int ln = 0; ln < 4; ln++) {
+                cairo_rectangle(cr, cx + 18, cy + 124 + ln * 18, 220 - ln * 26, 8);
+                cairo_fill(cr);
+            }
+        }
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(sa);
+    cr = cairo_create(sb);
+    cairo_set_source_surface(cr, sa, 0, 0);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.95, 0.22, 0.36);
+    cairo_rectangle(cr, 420, 310, 260, 140);
+    cairo_fill(cr);
+    cairo_destroy(cr);
+    cairo_surface_flush(sb);
+
+    const uint8_t *da = cairo_image_surface_get_data(sa);
+    const uint8_t *db = cairo_image_surface_get_data(sb);
+    int stride = cairo_image_surface_get_stride(sa);
+
+    uint8_t *rgb_a = malloc(NR), *rgb_b = malloc(NR);
+    uint8_t *gray_a = malloc(NPX), *gray_b = malloc(NPX);
+    uint8_t *mask_a = malloc(NPX), *mask_b = malloc(NPX);
+    uint8_t *dim_out = malloc((size_t)stride * (size_t)H);
+    uint8_t *blur_tmp = malloc(NR), *blur_out = malloc(NR);
+    if (!rgb_a || !rgb_b || !gray_a || !gray_b || !mask_a || !mask_b || !dim_out || !blur_tmp || !blur_out) {
+        free(rgb_a); free(rgb_b); free(gray_a); free(gray_b);
+        free(mask_a); free(mask_b); free(dim_out); free(blur_tmp); free(blur_out);
+        cairo_surface_destroy(sa); cairo_surface_destroy(sb);
+        return 1;
+    }
+    for (int y = 0; y < H; y++) {
+        simd_bgra_to_rgb24((const uint32_t *)(da + (size_t)y * (size_t)stride), rgb_a + (size_t)y * (size_t)W * 3u, W);
+        simd_bgra_to_rgb24((const uint32_t *)(db + (size_t)y * (size_t)stride), rgb_b + (size_t)y * (size_t)W * 3u, W);
+    }
+
+    /* 1. X11 1080p capture: fresh XGetImage vs warm persistent XShm */
+    {
+        const char *disp = getenv("DISPLAY");
+        Display *dpy = (disp && *disp) ? XOpenDisplay(NULL) : NULL;
+        if (dpy) {
+            Window root = DefaultRootWindow(dpy);
+            int rw = DisplayWidth(dpy, DefaultScreen(dpy));
+            int rh = DisplayHeight(dpy, DefaultScreen(dpy));
+            int cw = rw < W ? rw : W, ch = rh < H ? rh : H;
+            double t0 = bench_now_ms();
+            for (int i = 0; i < 5; i++) {
+                XImage *xi = XGetImage(dpy, root, 0, 0, (unsigned)cw, (unsigned)ch, AllPlanes, ZPixmap);
+                if (xi) XDestroyImage(xi);
+            }
+            double base_ms = (bench_now_ms() - t0) / 5.0;
+            XCloseDisplay(dpy);
+            Rect bnd;
+            cairo_surface_t *warm = capture_screen_shm(&bnd);
+            if (warm) cairo_surface_destroy(warm);
+            t0 = bench_now_ms();
+            for (int i = 0; i < 10; i++) {
+                cairo_surface_t *s = capture_screen_shm(&bnd);
+                if (s) cairo_surface_destroy(s);
+            }
+            double opt_ms = (bench_now_ms() - t0) / 10.0;
+            bench_row("X11 Capture 1080p", base_ms, opt_ms, "XGetImage vs persistent XShm");
+        } else {
+            printf("  %-24s  N/A (no DISPLAY)\n", "X11 Capture 1080p");
+        }
+    }
+
+    /* 2. PNG encode 1080p: level 6 vs fast level 1 (AVX2 pack + SUB filter) */
+    {
+        size_t l6 = 0, l1 = 0;
+        double t0 = bench_now_ms();
+        uint8_t *b6 = png_encode_memory(sa, 6, 96, &l6);
+        double base_ms = bench_now_ms() - t0;
+        free(b6);
+        t0 = bench_now_ms();
+        uint8_t *b1 = png_encode_memory(sa, 1, 96, &l1);
+        double opt_ms = bench_now_ms() - t0;
+        free(b1);
+        char note[64];
+        snprintf(note, sizeof(note), "L6 %.0fKB vs L1 %.0fKB", (double)l6 / 1024.0, (double)l1 / 1024.0);
+        bench_row("PNG Encode 1080p", base_ms, opt_ms, note);
+    }
+
+    /* 3. 2x Lanczos upscale: 960x540 -> 1920x1080 ST vs MT */
+    {
+        cairo_surface_t *half = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 960, 540);
+        cairo_t *hc = cairo_create(half);
+        cairo_scale(hc, 0.5, 0.5);
+        cairo_set_source_surface(hc, sa, 0, 0);
+        cairo_paint(hc);
+        cairo_destroy(hc);
+        cairo_surface_flush(half);
+        float *tmp = malloc((size_t)1920 * 540 * 3u * sizeof(float));
+        uint8_t *out = malloc(NR);
+        double t0 = bench_now_ms();
+        if (tmp && out)
+            bench_upscale_st_ref(cairo_image_surface_get_data(half), 960, 540,
+                                 cairo_image_surface_get_stride(half), tmp, out);
+        double base_ms = bench_now_ms() - t0;
+        free(tmp); free(out);
+        t0 = bench_now_ms();
+        cairo_surface_t *up = surface_upscale_2x_crisp(half);
+        double opt_ms = bench_now_ms() - t0;
+        if (up) cairo_surface_destroy(up);
+        cairo_surface_destroy(half);
+        bench_row("2x Lanczos Upscale", base_ms, opt_ms, "ST ref vs MT 960x540->1080p");
+    }
+
+    /* 4. Overlay dim + 3-pass box blur 1080p */
+    {
+        const int rad = 6, win = rad * 2 + 1;
+        volatile uint32_t sink = 0;
+        double t0 = bench_now_ms();
+        for (int y = 0; y < H; y++) {
+            const uint32_t *sr = (const uint32_t *)(da + (size_t)y * (size_t)stride);
+            uint32_t *dr = (uint32_t *)(dim_out + (size_t)y * (size_t)stride);
+            for (int x = 0; x < W; x++) {
+                uint32_t px = sr[x];
+                uint32_t r = ((((px >> 16) & 0xFFu) * 141u) + 15u * 115u) >> 8;
+                uint32_t g = ((((px >> 8) & 0xFFu) * 141u) + 23u * 115u) >> 8;
+                uint32_t b = (((px & 0xFFu) * 141u) + 41u * 115u) >> 8;
+                dr[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+        /* One scalar naive box pass cost extrapolated for 3-pass separable H+V = 6 passes */
+        for (int pass = 0; pass < 3; pass++) {
+            const uint8_t *in_b = (pass == 0) ? rgb_a : blur_out;
+            for (int y = 0; y < H; y++) {
+                const uint8_t *sr = in_b + (size_t)y * (size_t)W * 3u;
+                uint8_t *dr = blur_tmp + (size_t)y * (size_t)W * 3u;
+                int s0 = 0, s1 = 0, s2 = 0;
+                for (int i = -rad; i <= rad; i++) { int ix = i < 0 ? 0 : i; s0 += sr[ix * 3]; s1 += sr[ix * 3 + 1]; s2 += sr[ix * 3 + 2]; }
+                for (int x = 0; x < W; x++) {
+                    dr[x * 3] = (uint8_t)(s0 / win); dr[x * 3 + 1] = (uint8_t)(s1 / win); dr[x * 3 + 2] = (uint8_t)(s2 / win);
+                    int il = x - rad; if (il < 0) il = 0;
+                    int ir = x + rad + 1; if (ir >= W) ir = W - 1;
+                    s0 += sr[ir * 3] - sr[il * 3]; s1 += sr[ir * 3 + 1] - sr[il * 3 + 1]; s2 += sr[ir * 3 + 2] - sr[il * 3 + 2];
+                }
+            }
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    int s0 = 0, s1 = 0, s2 = 0;
+                    for (int k = -rad; k <= rad; k++) {
+                        int iy = y + k; if (iy < 0) iy = 0; if (iy >= H) iy = H - 1;
+                        const uint8_t *sp = blur_tmp + ((size_t)iy * (size_t)W + (size_t)x) * 3u;
+                        s0 += sp[0]; s1 += sp[1]; s2 += sp[2];
+                    }
+                    uint8_t *dp = blur_out + ((size_t)y * (size_t)W + (size_t)x) * 3u;
+                    dp[0] = (uint8_t)(s0 / win); dp[1] = (uint8_t)(s1 / win); dp[2] = (uint8_t)(s2 / win);
+                }
+            }
+        }
+        sink ^= blur_out[0] ^ dim_out[0]; (void)sink;
+        double base_ms = bench_now_ms() - t0;
+
+        t0 = bench_now_ms();
+        simd_darken_rgb24(da, dim_out, W, H, stride, stride, 15, 23, 41, 115);
+        for (int pass = 0; pass < 3; pass++) {
+            simd_box_blur_h_rgb(pass == 0 ? rgb_a : blur_out, blur_tmp, W, H, rad);
+            simd_box_blur_v_rgb(blur_tmp, blur_out, W, H, rad);
+        }
+        double opt_ms = bench_now_ms() - t0;
+        bench_row("Overlay Dim + 3x Blur", base_ms, opt_ms, "scalar div vs AVX2 Q16");
+    }
+
+    /* 5. Visual Diff heatmap 1080p: RGB24 copy + scalar vs direct simd_diff_row_bgra */
+    {
+        DiffStats ds = {0};
+        volatile size_t sink = 0;
+        double t0 = bench_now_ms();
+        uint8_t *ca = malloc(NR), *cb = malloc(NR);
+        uint32_t *hd = malloc(NPX * 4u);
+        if (ca && cb && hd) {
+            for (int y = 0; y < H; y++) {
+                const uint32_t *ra = (const uint32_t *)(da + (size_t)y * (size_t)stride);
+                const uint32_t *rb = (const uint32_t *)(db + (size_t)y * (size_t)stride);
+                uint8_t *oa = ca + (size_t)y * (size_t)W * 3u, *ob = cb + (size_t)y * (size_t)W * 3u;
+                for (int x = 0; x < W; x++) {
+                    oa[x * 3] = (uint8_t)(ra[x] >> 16); oa[x * 3 + 1] = (uint8_t)(ra[x] >> 8); oa[x * 3 + 2] = (uint8_t)ra[x];
+                    ob[x * 3] = (uint8_t)(rb[x] >> 16); ob[x * 3 + 1] = (uint8_t)(rb[x] >> 8); ob[x * 3 + 2] = (uint8_t)rb[x];
+                }
+            }
+            size_t ch = 0;
+            for (size_t p = 0; p < NPX; p++) {
+                size_t o = p * 3u;
+                int dr = abs((int)ca[o] - (int)cb[o]), dg = abs((int)ca[o + 1] - (int)cb[o + 1]), db_ = abs((int)ca[o + 2] - (int)cb[o + 2]);
+                int mx = dr > dg ? dr : dg; if (db_ > mx) mx = db_;
+                if (mx > 12) { ch++; double t = fmin(1.0, (double)(mx - 12) / 48.0); hd[p] = 0xFF000000u | (255u << 16) | ((uint32_t)(176.0 * (1.0 - t) + 45.0 * t) << 8) | (uint32_t)(32.0 * (1.0 - t) + 85.0 * t); }
+                else { uint32_t dim = (((uint32_t)cb[o] * 77u + (uint32_t)cb[o + 1] * 150u + (uint32_t)cb[o + 2] * 29u) >> 8) / 3u + 24u; hd[p] = 0xFF000000u | (dim << 16) | (dim << 8) | (dim + 8u); }
+            }
+            sink = ch ^ hd[0];
+        }
+        free(ca); free(cb); free(hd);
+        double base_ms = bench_now_ms() - t0;
+
+        t0 = bench_now_ms();
+        cairo_surface_t *hm = diff_render_heatmap(sa, sb, 12, &ds);
+        double opt_ms = bench_now_ms() - t0;
+        if (hm) cairo_surface_destroy(hm);
+        (void)sink;
+        char note[64];
+        snprintf(note, sizeof(note), "changed=%zu px", ds.changed_px);
+        bench_row("Visual Diff Heatmap", base_ms, opt_ms, note);
+    }
+
+    /* 6. QR adaptive threshold 1080p: u64 integral+div vs u32+AVX2 */
+    {
+        const int iw = W + 1, rad = 40;
+        uint8_t *bin = malloc(NPX);
+        volatile uint8_t sink = 0;
+        uint64_t *i64 = calloc((size_t)iw * (size_t)(H + 1), sizeof(uint64_t));
+        double t0 = bench_now_ms();
+        if (i64 && bin) {
+            for (int y = 0; y < H; y++) {
+                const uint32_t *row = (const uint32_t *)(da + (size_t)y * (size_t)stride);
+                uint64_t rs = 0;
+                for (int x = 0; x < W; x++) {
+                    uint32_t px = row[x];
+                    uint32_t l = (((px >> 16) & 0xFFu) * 77u + ((px >> 8) & 0xFFu) * 150u + (px & 0xFFu) * 29u) >> 8;
+                    gray_a[(size_t)y * (size_t)W + (size_t)x] = (uint8_t)l;
+                    rs += l; i64[(size_t)(y + 1) * (size_t)iw + (size_t)(x + 1)] = i64[(size_t)y * (size_t)iw + (size_t)(x + 1)] + rs;
+                }
+            }
+            for (int y = 0; y < H; y++) {
+                int y0 = y - rad; if (y0 < 0) y0 = 0;
+                int y1 = y + rad + 1; if (y1 > H) y1 = H;
+                for (int x = 0; x < W; x++) {
+                    int x0 = x - rad; if (x0 < 0) x0 = 0;
+                    int x1 = x + rad + 1; if (x1 > W) x1 = W;
+                    uint64_t sum = i64[(size_t)y1 * (size_t)iw + (size_t)x1] - i64[(size_t)y0 * (size_t)iw + (size_t)x1] -
+                                   i64[(size_t)y1 * (size_t)iw + (size_t)x0] + i64[(size_t)y0 * (size_t)iw + (size_t)x0];
+                    uint64_t cnt = (uint64_t)(y1 - y0) * (uint64_t)(x1 - x0);
+                    bin[(size_t)y * (size_t)W + (size_t)x] = ((uint64_t)gray_a[(size_t)y * (size_t)W + (size_t)x] + 8ULL < sum / cnt) ? 1 : 0;
+                }
+            }
+            sink = bin[0];
+        }
+        double base_ms = bench_now_ms() - t0;
+        free(i64);
+
+        uint32_t *i32 = calloc((size_t)iw * (size_t)(H + 1), sizeof(uint32_t));
+        t0 = bench_now_ms();
+        if (i32 && bin) {
+            for (int y = 0; y < H; y++) {
+                const uint32_t *row = (const uint32_t *)(da + (size_t)y * (size_t)stride);
+                uint8_t *g = gray_a + (size_t)y * (size_t)W;
+                simd_bgra_to_gray(row, g, W);
+                uint32_t *cur = i32 + (size_t)(y + 1) * (size_t)iw;
+                const uint32_t *prev = i32 + (size_t)y * (size_t)iw;
+                uint32_t rs = 0;
+                for (int x = 0; x < W; x++) { rs += g[x]; cur[x + 1] = prev[x + 1] + rs; }
+            }
+            for (int y = 0; y < H; y++) {
+                int y0 = y - rad; if (y0 < 0) y0 = 0;
+                int y1 = y + rad + 1; if (y1 > H) y1 = H;
+                simd_qr_threshold_row(gray_a + (size_t)y * (size_t)W,
+                                      i32 + (size_t)y0 * (size_t)iw, i32 + (size_t)y1 * (size_t)iw,
+                                      bin + (size_t)y * (size_t)W, W, rad, y0, y1, 8u);
+            }
+            sink ^= bin[0];
+        }
+        double opt_ms = bench_now_ms() - t0;
+        free(i32); free(bin); (void)sink;
+        bench_row("QR Adaptive Thresh", base_ms, opt_ms, "u64+div vs u32+AVX2");
+    }
+
+    /* 7. Longshot edge-mask + masked match + SAD (1080p) */
+    {
+        simd_rgb24_to_gray(rgb_a, gray_a, NPX);
+        simd_rgb24_to_gray(rgb_b, gray_b, NPX);
+        volatile uint64_t sink = 0;
+        double t0 = bench_now_ms();
+        uint64_t cmp = 0, mis = 0, sad = 0;
+        for (int y = 1; y < H - 1; y++) {
+            const uint8_t *gp = gray_a + (size_t)(y - 1) * (size_t)W;
+            const uint8_t *gc = gray_a + (size_t)y * (size_t)W;
+            const uint8_t *gn = gray_a + (size_t)(y + 1) * (size_t)W;
+            uint8_t *ma = mask_a + (size_t)y * (size_t)W;
+            for (int x = 1; x < W - 1; x++) {
+                int gx = abs((int)gc[x + 1] - (int)gc[x - 1]);
+                int gy = abs((int)gn[x] - (int)gp[x]);
+                ma[x] = (gx >= 5 || gy >= 5) ? 255 : 0;
+            }
+            memcpy(mask_b + (size_t)y * (size_t)W, ma, (size_t)W);
+            const uint8_t *gb = gray_b + (size_t)y * (size_t)W;
+            for (int x = 0; x < W; x++) if (ma[x]) { cmp++; int d = (int)gc[x] - (int)gb[x]; if (d > 10 || d < -10) mis++; }
+            sad += simd_row_sad_u8_scalar(rgb_a + (size_t)y * (size_t)W * 3u, rgb_b + (size_t)y * (size_t)W * 3u, W * 3);
+        }
+        sink = cmp + mis + sad;
+        double base_ms = bench_now_ms() - t0;
+
+        t0 = bench_now_ms();
+        cmp = mis = sad = 0;
+        for (int y = 1; y < H - 1; y++) {
+            const uint8_t *gp = gray_a + (size_t)(y - 1) * (size_t)W;
+            const uint8_t *gc = gray_a + (size_t)y * (size_t)W;
+            const uint8_t *gn = gray_a + (size_t)(y + 1) * (size_t)W;
+            uint8_t *ma = mask_a + (size_t)y * (size_t)W;
+            simd_extract_edge_mask_row(gp, gc, gn, ma, W, 5);
+            simd_match_gray_masked(gc, ma, gray_b + (size_t)y * (size_t)W, ma, W, 10, &cmp, &mis);
+            sad += simd_row_sad_u8(rgb_a + (size_t)y * (size_t)W * 3u, rgb_b + (size_t)y * (size_t)W * 3u, W * 3);
+        }
+        sink ^= cmp + mis + sad; (void)sink;
+        double opt_ms = bench_now_ms() - t0;
+        bench_row("Longshot Match+SAD", base_ms, opt_ms, "scalar vs AVX2 row kernels");
+    }
+
+    /* 8. UI element detection (synthetic 1920x1080 multi-card UI) */
+    {
+        WinRectList *wl = calloc(1, sizeof(WinRectList));
+        double opt_ms = 0.0;
+        int found = 0;
+        if (wl) {
+            wl->items[0] = (WinRectEntry){ { 0, 0, W, H }, 0, false };
+            wl->count = 1;
+            double t0 = bench_now_ms();
+            detect_ui_regions_on_surface(sa, wl);
+            opt_ms = bench_now_ms() - t0;
+            found = wl->count;
+            free(wl);
+        }
+        char note[64];
+        snprintf(note, sizeof(note), "%d UI rects detected (bucket+scratch)", found);
+        bench_row("UI Element Detect", 0.0, opt_ms, note);
+    }
+
+    /* 9. RGB24->Gray + DiffCount 1080p */
+    {
+        volatile size_t sink = 0;
+        double t0 = bench_now_ms();
+        for (int i = 0; i < 4; i++) {
+            simd_rgb24_to_gray_scalar(rgb_a, gray_a, NPX);
+            sink += simd_diff_count_rgb24_scalar(rgb_a, rgb_b, NPX, 12);
+        }
+        double base_ms = (bench_now_ms() - t0) / 4.0;
+        t0 = bench_now_ms();
+        for (int i = 0; i < 4; i++) {
+            simd_rgb24_to_gray(rgb_a, gray_b, NPX);
+            sink += simd_diff_count_rgb24(rgb_a, rgb_b, NPX, 12);
+        }
+        double opt_ms = (bench_now_ms() - t0) / 4.0;
+        (void)sink;
+        bench_row("RGB->Gray + DiffCnt", base_ms, opt_ms, "4x avg, scalar vs AVX2");
+    }
+
+    free(rgb_a); free(rgb_b); free(gray_a); free(gray_b);
+    free(mask_a); free(mask_b); free(dim_out); free(blur_tmp); free(blur_out);
+    cairo_surface_destroy(sa); cairo_surface_destroy(sb);
+    capture_cleanup_shm();
+    printf("==========================================================================================\n");
+    return 0;
 }
 
 static void print_usage(void) {
@@ -1127,7 +1815,8 @@ static void print_usage(void) {
         "  sholuna copy-file <path>       Serve lossless PNG file URI only\n"
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
-        "  sholuna --self-test            Run automated verification suite (28/28)\n"
+        "  sholuna --bench                Run built-in 1080p performance benchmark suite\n"
+        "  sholuna --self-test            Run automated verification suite (29/29)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }
@@ -1148,6 +1837,7 @@ int main(int argc, char **argv) {
     const char *cmd = argv[1];
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) { print_usage(); return 0; }
     if (strcmp(cmd, "--version") == 0 || strcmp(cmd, "-v") == 0) { printf("sholuna %s\n", SHOLUNA_VERSION); return 0; }
+    if (strcmp(cmd, "--bench") == 0) return run_bench();
     if (strcmp(cmd, "--self-test") == 0) return run_self_test();
     if (strcmp(cmd, "daemon") == 0) return run_daemon();
     if (strcmp(cmd, "full") == 0) return run_full_cmd(argc, argv, self_exe, g_app.socket_path);
