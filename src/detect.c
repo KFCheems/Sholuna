@@ -273,13 +273,13 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
     int w = x1 - x0, h = y1 - y0;
     if (w < 24 || h < 20) return;
 
-    int seg_cap = 2048;
+    int seg_cap = 3072;
     HSeg *hsegs = malloc((size_t)seg_cap * sizeof(HSeg));
     VSeg *vsegs = malloc((size_t)seg_cap * sizeof(VSeg));
     if (!hsegs || !vsegs) { free(hsegs); free(vsegs); return; }
     int nh = 0, nv = 0;
 
-    /* Extract straight horizontal edge segments (Gy >= 10, len >= 24px) */
+    /* Extract straight horizontal edge segments (Gy >= 9, len >= 16px) */
     for (int gy = y0 + 1; gy < y1 && nh < seg_cap; gy++) {
         int oy = gy >> 1;
         if (oy >= oh) continue;
@@ -290,13 +290,13 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
                 int ox = gx >> 1;
                 if (ox < ow && owner[(size_t)oy * (size_t)ow + (size_t)ox] == z_group) {
                     is_edge = (ch_max_diff(get_px(data, stride, gx, gy),
-                                           get_px(data, stride, gx, gy - 1)) >= 10);
+                                           get_px(data, stride, gx, gy - 1)) >= 9);
                 }
             }
             if (is_edge) {
                 run++;
             } else {
-                if (run >= 24 && nh < seg_cap) {
+                if (run >= 16 && nh < seg_cap) {
                     hsegs[nh++] = (HSeg){ gy, gx - run, gx - 1 };
                 }
                 run = 0;
@@ -324,21 +324,21 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
                     int ox = gx >> 1;
                     if (ox < ow && orow[ox] == z_group) {
                         is_edge = (ch_max_diff(get_px(data, stride, gx, gy),
-                                               get_px(data, stride, gx - 1, gy)) >= 10);
+                                               get_px(data, stride, gx - 1, gy)) >= 9);
                     }
                 }
                 if (is_edge) {
                     if (v_run[lx] == 0) v_start[lx] = gy;
                     v_run[lx]++;
                 } else if (v_run[lx] > 0) {
-                    if (v_run[lx] >= 18 && nv < seg_cap)
+                    if (v_run[lx] >= 10 && nv < seg_cap)
                         vsegs[nv++] = (VSeg){ gx, v_start[lx], v_start[lx] + v_run[lx] - 1 };
                     v_run[lx] = 0;
                 }
             }
         }
         for (int lx = 0; lx < w - 1; lx++) {
-            if (v_run[lx] >= 18 && nv < seg_cap)
+            if (v_run[lx] >= 10 && nv < seg_cap)
                 vsegs[nv++] = (VSeg){ x0 + 1 + lx, v_start[lx], v_start[lx] + v_run[lx] - 1 };
         }
         free(v_run); free(v_start);
@@ -450,7 +450,7 @@ static void detect_edge_boxes_in_pane(const uint8_t *data, int stride, Rect pane
         if (comp_h[i] < 2 || comp_v[i] < 2) continue;
         int bw = maxx[i] - minx[i] + 1;
         int bh = maxy[i] - miny[i] + 1;
-        if (bw < 28 || bh < 22) continue;
+        if (bw < 22 || bh < 18) continue;
         if ((int64_t)bw * (int64_t)bh > (parea * 95) / 100) continue;
         Rect box = { minx[i], miny[i], bw, bh };
         push_visual_rect(list, box, pane, win_rect, z_group);
@@ -530,7 +530,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
             int ox = gx >> 1;
             if (ox >= ow || owner[(size_t)oy * (size_t)ow + (size_t)ox] != z_group) continue;
             uint32_t px = get_px(data, stride, gx, gy);
-            if (rgb_max_diff_ref(px, bgr, bgg, bgb) >= 8) {
+            if (rgb_max_diff_ref(px, bgr, bgg, bgb) >= 7) {
                 raw[(size_t)hy * (size_t)hw + (size_t)hx] = 1;
             }
         }
@@ -603,7 +603,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
                     if (cx < x0 || cx > fx1) continue;
                     bool hit = false;
                     for (int y = fy0; y <= fy1; y += 2) {
-                        if (rgb_max_diff_ref(get_px(data, stride, cx, y), bgr, bgg, bgb) >= 8) { hit = true; break; }
+                        if (rgb_max_diff_ref(get_px(data, stride, cx, y), bgr, bgg, bgb) >= 7) { hit = true; break; }
                     }
                     if (hit) { rx0 = cx; break; }
                 }
@@ -612,7 +612,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
                     if (cx < rx0 || cx >= x1) continue;
                     bool hit = false;
                     for (int y = fy0; y <= fy1; y += 2) {
-                        if (rgb_max_diff_ref(get_px(data, stride, cx, y), bgr, bgg, bgb) >= 8) { hit = true; break; }
+                        if (rgb_max_diff_ref(get_px(data, stride, cx, y), bgr, bgg, bgb) >= 7) { hit = true; break; }
                     }
                     if (hit) { rx1 = cx; break; }
                 }
@@ -621,7 +621,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
                     if (cy < y0 || cy > fy1) continue;
                     bool hit = false;
                     for (int x = rx0; x <= rx1; x += 2) {
-                        if (rgb_max_diff_ref(get_px(data, stride, x, cy), bgr, bgg, bgb) >= 8) { hit = true; break; }
+                        if (rgb_max_diff_ref(get_px(data, stride, x, cy), bgr, bgg, bgb) >= 7) { hit = true; break; }
                     }
                     if (hit) { ry0 = cy; break; }
                 }
@@ -630,7 +630,7 @@ static void detect_filled_elements_in_pane(const uint8_t *data, int stride, Rect
                     if (cy < ry0 || cy >= y1) continue;
                     bool hit = false;
                     for (int x = rx0; x <= rx1; x += 2) {
-                        if (rgb_max_diff_ref(get_px(data, stride, x, cy), bgr, bgg, bgb) >= 8) { hit = true; break; }
+                        if (rgb_max_diff_ref(get_px(data, stride, x, cy), bgr, bgg, bgb) >= 7) { hit = true; break; }
                     }
                     if (hit) { ry1 = cy; break; }
                 }
@@ -727,24 +727,48 @@ static bool atspi_role_useful(AtspiRole role) {
         case ATSPI_ROLE_COMBO_BOX:
         case ATSPI_ROLE_SLIDER:
         case ATSPI_ROLE_LIST_ITEM:
+        case ATSPI_ROLE_SCROLL_PANE:
+        case ATSPI_ROLE_MENU_BAR:
+        case ATSPI_ROLE_STATUS_BAR:
+        case ATSPI_ROLE_TEXT:
+        case ATSPI_ROLE_IMAGE:
+        case ATSPI_ROLE_TABLE_CELL:
+        case ATSPI_ROLE_TREE_ITEM:
+        case ATSPI_ROLE_GROUPING:
+        case ATSPI_ROLE_SECTION:
+        case ATSPI_ROLE_DOCUMENT_WEB:
             return true;
         default:
             return false;
     }
 }
 
-static int find_zgroup_for_rect(const WinRectList *list, Rect r) {
+static const WinRectEntry *find_top_entry_for_rect(const WinRectList *list, Rect r,
+                                                   int *out_zgroup, Rect *out_client) {
     int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+    const WinRectEntry *best = NULL;
     int best_z = INT_MAX;
     for (int i = 0; i < list->count; i++) {
         const WinRectEntry *e = &list->items[i];
         if (e->is_child || e->z_group == INT_MAX) continue;
         if (cx >= e->rect.x && cx < e->rect.x + e->rect.w &&
             cy >= e->rect.y && cy < e->rect.y + e->rect.h) {
-            if (e->z_group < best_z) best_z = e->z_group;
+            if (e->z_group < best_z) { best_z = e->z_group; best = e; }
         }
     }
-    return best_z;
+    if (!best) return NULL;
+    if (out_zgroup) *out_zgroup = best_z;
+    if (out_client) {
+        Rect cl = {
+            best->rect.x + best->frame_l,
+            best->rect.y + best->frame_t,
+            best->rect.w - best->frame_l - best->frame_r,
+            best->rect.h - best->frame_t - best->frame_b
+        };
+        if (cl.w < 32 || cl.h < 32) cl = best->rect;
+        *out_client = cl;
+    }
+    return best;
 }
 
 static void atspi_walk(AtspiAccessible *acc, int depth, AtspiCtx *ctx) {
@@ -770,8 +794,21 @@ static void atspi_walk(AtspiAccessible *acc, int depth, AtspiCtx *ctx) {
             if (!err && ext && ext->width >= 14 && ext->height >= 14 &&
                 ext->width <= 1920 && ext->height <= 1080) {
                 Rect r = { ext->x, ext->y, ext->width, ext->height };
-                int zg = find_zgroup_for_rect(ctx->list, r);
-                if (zg != INT_MAX) {
+                int zg = INT_MAX;
+                Rect client = {0};
+                if (find_top_entry_for_rect(ctx->list, r, &zg, &client)) {
+                    /* Clamp to owning top-level client area (exclude SSD frame/titlebar) */
+                    int x0 = r.x > client.x ? r.x : client.x;
+                    int y0 = r.y > client.y ? r.y : client.y;
+                    int x1 = (r.x + r.w) < (client.x + client.w) ? (r.x + r.w) : (client.x + client.w);
+                    int y1 = (r.y + r.h) < (client.y + client.h) ? (r.y + r.h) : (client.y + client.h);
+                    int cw = x1 - x0, ch = y1 - y0;
+                    int orig_w = r.w, orig_h = r.h;
+                    if (cw < 14 || ch < 14) goto after_atspi_add;
+                    if (orig_w > 0 && orig_h > 0 &&
+                        (int64_t)cw * (int64_t)ch > ((int64_t)orig_w * (int64_t)orig_h * 95) / 100)
+                        goto after_atspi_add;
+                    r = (Rect){ x0, y0, cw, ch };
                     bool dup = false;
                     for (int i = 0; i < ctx->list->count; i++) {
                         Rect e = ctx->list->items[i].rect;
@@ -782,10 +819,12 @@ static void atspi_walk(AtspiAccessible *acc, int depth, AtspiCtx *ctx) {
                         }
                     }
                     if (!dup) {
-                        ctx->list->items[ctx->list->count++] = (WinRectEntry){ r, zg, true };
+                        WinRectEntry ent = { r, zg, true, 0, 0, 0, 0 };
+                        ctx->list->items[ctx->list->count++] = ent;
                         ctx->added++;
                     }
                 }
+after_atspi_add:;
             }
             if (err) { g_error_free(err); err = NULL; }
             g_free(ext);
@@ -819,7 +858,7 @@ int detect_atspi_regions(WinRectList *list) {
     if (!s_ok) return 0;
     AtspiAccessible *desk = atspi_get_desktop(0);
     if (!desk) { s_ok = false; return 0; }
-    AtspiCtx ctx = { list, g_get_monotonic_time() + 8000, 0, 0 };
+    AtspiCtx ctx = { list, g_get_monotonic_time() + 12000, 0, 0 };
     GError *err = NULL;
     gint apps = atspi_accessible_get_child_count(desk, &err);
     if (!err) {
@@ -850,7 +889,7 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
     if (sw < 32 || sh < 32 || !data) return;
 
     /* Collect top-level visible windows ordered by z_group ascending */
-    typedef struct { Rect rect; int z_group; } TopWin;
+    typedef struct { Rect rect; Rect client; int z_group; } TopWin;
     TopWin tops[MAX_TOP_WINS];
     int ntop = 0;
     for (int i = 0; i < list->count; i++) {
@@ -865,6 +904,14 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
         }
         if (pos < MAX_TOP_WINS) {
             tops[pos].rect = e->rect;
+            Rect cl = {
+                e->rect.x + e->frame_l,
+                e->rect.y + e->frame_t,
+                e->rect.w - e->frame_l - e->frame_r,
+                e->rect.h - e->frame_t - e->frame_b
+            };
+            if (cl.w < 48 || cl.h < 32) cl = e->rect;
+            tops[pos].client = cl;
             tops[pos].z_group = e->z_group;
             if (ntop < MAX_TOP_WINS) ntop++;
         }
@@ -907,9 +954,16 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
         if (wr.y + wr.h > sh) wr.h = sh - wr.y;
         if (wr.w < 48 || wr.h < 32) continue;
 
+        Rect cl = tops[t].client;
+        if (cl.x < 0) { cl.w += cl.x; cl.x = 0; }
+        if (cl.y < 0) { cl.h += cl.y; cl.y = 0; }
+        if (cl.x + cl.w > sw) cl.w = sw - cl.x;
+        if (cl.y + cl.h > sh) cl.h = sh - cl.y;
+        if (cl.w < 48 || cl.h < 32) cl = wr;
+
         int nleaf = 0;
-        xy_split_pane(data, stride, wr, wr, tops[t].z_group, 0, list, leaves, &nleaf);
-        if (nleaf == 0) record_pane(leaves, &nleaf, wr, tops[t].z_group);
+        xy_split_pane(data, stride, cl, wr, tops[t].z_group, 0, list, leaves, &nleaf);
+        if (nleaf == 0) record_pane(leaves, &nleaf, cl, tops[t].z_group);
 
         for (int p = 0; p < nleaf && list->count < MAX_WIN_RECTS - 16; p++) {
             detect_edge_boxes_in_pane(data, stride, leaves[p].rect, wr, tops[t].z_group,
@@ -922,5 +976,4 @@ void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list) {
 
     free(owner);
     free(sc);
-    detect_atspi_regions(list);
 }

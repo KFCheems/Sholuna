@@ -1336,6 +1336,85 @@ static int run_self_test(void) {
         else { printf("[FAIL] 29. SIMD parity mask=0x%x\n", bad); fails++; }
     }
 
+    /* 30. Window-edge & titlebar whole-window snap (CSD / SSD / dock) + inner element picking */
+    {
+        WinRectList wl;
+        memset(&wl, 0, sizeof(wl));
+        Rect scr30 = {0, 0, 1920, 1080};
+        int ok30 = 0, tot30 = 0;
+        /* CSD window (0,0,1280,800) with compact button (1220,12,28,28) and sidebar (0,0,220,800) */
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {0, 0, 1280, 800}, .z_group = 0, .is_child = false };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {0, 0, 220, 800}, .z_group = 0, .is_child = true };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {220, 0, 1060, 44}, .z_group = 0, .is_child = true };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {220, 44, 1060, 756}, .z_group = 0, .is_child = true };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {1220, 12, 28, 28}, .z_group = 0, .is_child = true };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = scr30, .z_group = INT_MAX, .is_child = false };
+
+        struct { int mx, my, ex, ey, ew, eh; } csd_cases[7] = {
+            { 4, 400, 0, 0, 1280, 800 },       /* left edge -> whole window */
+            { 1276, 400, 0, 0, 1280, 800 },    /* right edge -> whole window */
+            { 600, 4, 0, 0, 1280, 800 },       /* top edge -> whole window */
+            { 600, 796, 0, 0, 1280, 800 },     /* bottom edge -> whole window */
+            { 600, 22, 0, 0, 1280, 800 },      /* blank CSD titlebar -> whole window */
+            { 1234, 26, 1220, 12, 28, 28 },    /* compact titlebar button -> button */
+            { 100, 400, 0, 0, 220, 800 },      /* interior sidebar -> sidebar */
+        };
+        for (int i = 0; i < 7; i++) {
+            Rect r = capture_find_window_at(&wl, csd_cases[i].mx, csd_cases[i].my, scr30);
+            tot30++;
+            if (r.x == csd_cases[i].ex && r.y == csd_cases[i].ey &&
+                r.w == csd_cases[i].ew && r.h == csd_cases[i].eh) ok30++;
+            else printf("  [dbg30] CSD case %d (%d,%d) got %d,%d %dx%d want %d,%d %dx%d\n",
+                        i, csd_cases[i].mx, csd_cases[i].my, r.x, r.y, r.w, r.h,
+                        csd_cases[i].ex, csd_cases[i].ey, csd_cases[i].ew, csd_cases[i].eh);
+        }
+
+        /* SSD window (141,12,1300,888) with frames 5/5/29/5, client child, inner button */
+        WinRectList wl_ssd;
+        memset(&wl_ssd, 0, sizeof(wl_ssd));
+        wl_ssd.items[wl_ssd.count++] = (WinRectEntry){ .rect = {141, 12, 1300, 888}, .z_group = 0, .is_child = false,
+                                                       .frame_l = 5, .frame_r = 5, .frame_t = 29, .frame_b = 5 };
+        wl_ssd.items[wl_ssd.count++] = (WinRectEntry){ .rect = {146, 41, 1290, 854}, .z_group = 0, .is_child = true };
+        wl_ssd.items[wl_ssd.count++] = (WinRectEntry){ .rect = {300, 200, 120, 40}, .z_group = 0, .is_child = true };
+        wl_ssd.items[wl_ssd.count++] = (WinRectEntry){ .rect = scr30, .z_group = INT_MAX, .is_child = false };
+        struct { int mx, my, ex, ey, ew, eh; } ssd_cases[3] = {
+            { 500, 26, 141, 12, 1300, 888 },   /* SSD titlebar -> whole window */
+            { 143, 400, 141, 12, 1300, 888 },  /* SSD left border -> whole window */
+            { 350, 220, 300, 200, 120, 40 },   /* inner button -> button */
+        };
+        for (int i = 0; i < 3; i++) {
+            Rect r = capture_find_window_at(&wl_ssd, ssd_cases[i].mx, ssd_cases[i].my, scr30);
+            tot30++;
+            if (r.x == ssd_cases[i].ex && r.y == ssd_cases[i].ey &&
+                r.w == ssd_cases[i].ew && r.h == ssd_cases[i].eh) ok30++;
+            else printf("  [dbg30] SSD case %d (%d,%d) got %d,%d %dx%d want %d,%d %dx%d\n",
+                        i, ssd_cases[i].mx, ssd_cases[i].my, r.x, r.y, r.w, r.h,
+                        ssd_cases[i].ex, ssd_cases[i].ey, ssd_cases[i].ew, ssd_cases[i].eh);
+        }
+
+        /* Thin dock (0,1046,1920,34) with icon (200,1049,28,28) */
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {0, 1046, 1920, 34}, .z_group = 2, .is_child = false };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {200, 1049, 28, 28}, .z_group = 2, .is_child = true };
+        wl.items[wl.count++] = (WinRectEntry){ .rect = {0, 0, 1920, 1046}, .z_group = 3, .is_child = false };
+        struct { int mx, my, ex, ey, ew, eh; } dock_cases[2] = {
+            { 214, 1063, 200, 1049, 28, 28 },  /* taskbar icon -> icon */
+            { 214, 1047, 0, 1046, 1920, 34 },  /* dock rim -> whole dock */
+        };
+        for (int i = 0; i < 2; i++) {
+            Rect r = capture_find_window_at(&wl, dock_cases[i].mx, dock_cases[i].my, scr30);
+            tot30++;
+            if (r.x == dock_cases[i].ex && r.y == dock_cases[i].ey &&
+                r.w == dock_cases[i].ew && r.h == dock_cases[i].eh) ok30++;
+            else printf("  [dbg30] Dock case %d (%d,%d) got %d,%d %dx%d want %d,%d %dx%d\n",
+                        i, dock_cases[i].mx, dock_cases[i].my, r.x, r.y, r.w, r.h,
+                        dock_cases[i].ex, dock_cases[i].ey, dock_cases[i].ew, dock_cases[i].eh);
+        }
+
+        if (ok30 == tot30)
+            printf("[PASS] 30. Window-edge & titlebar whole-window snap (CSD/SSD/dock: %d/%d)\n", ok30, tot30);
+        else { printf("[FAIL] 30. Window-edge/titlebar snap (%d/%d)\n", ok30, tot30); fails++; }
+    }
+
     printf("=== Result: %s (%d failures) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);
     return fails == 0 ? 0 : 1;
 }
@@ -1746,7 +1825,7 @@ static int run_bench(void) {
         double opt_ms = 0.0;
         int found = 0;
         if (wl) {
-            wl->items[0] = (WinRectEntry){ { 0, 0, W, H }, 0, false };
+            wl->items[0] = (WinRectEntry){ .rect = { 0, 0, W, H }, .z_group = 0, .is_child = false };
             wl->count = 1;
             double t0 = bench_now_ms();
             detect_ui_regions_on_surface(sa, wl);
@@ -1816,7 +1895,7 @@ static void print_usage(void) {
         "  sholuna copy-image <path>      Serve lossless PNG image bytes only\n"
         "  sholuna quit                   Stop running daemon\n"
         "  sholuna --bench                Run built-in 1080p performance benchmark suite\n"
-        "  sholuna --self-test            Run automated verification suite (29/29)\n"
+        "  sholuna --self-test            Run automated verification suite (30/30)\n"
         "  sholuna --version              Show version\n",
         SHOLUNA_VERSION);
 }

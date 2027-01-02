@@ -37,7 +37,7 @@
 | 模块 | 能力说明 |
 | :--- | :--- |
 | **原生全局快捷键** | 内置 X11 `XGrabKey` 引擎（`src/hotkey.c`），自动处理 Lock/NumLock 掩码、冲突探测、热重载与全屏自动避让（`_NET_WM_STATE_FULLSCREEN`） |
-| **混合智能选区捕获** | `MIT-SHM` 根窗口直采（约 52ms 启动）、`GTK_WINDOW_POPUP` + `XGrabKeyboard` 浮层、`_NET_CLIENT_LIST_STACKING` Z 序窗口探测、**AT-SPI2（8ms 预算，深度 ≤ 6）+ 纯 C 像素 UI 元素融合探测**（`src/detect.c`：XY-Cut、圆角/直角几何 L 角、实心对比框与无边框工具栏微图标聚类），支持**自定义形状（`F`：矩形 / 圆角矩形 / 椭圆 / 自由套索）**、**预设尺寸（`Shift+F`）**、双击元素直复制、滚轮与 `[`/`]` 层级步进、`Tab` 探测模式切换、8 控制点调框、`W/A/S/D` 1px 微调、`R` 重复上次选区、延时倒计时与 5 帧快照环（`,` / `.`） |
+| **混合智能选区捕获** | `MIT-SHM` 根窗口直采（约 52ms 启动）、`GTK_WINDOW_POPUP` + `XGrabKeyboard` 浮层、`_NET_CLIENT_LIST_STACKING` Z 序窗口探测并支持 **`_GTK_FRAME_EXTENTS` CSD 阴影裁切与 `_NET_FRAME_EXTENTS` SSD 边框元数据**、**窗口边缘 / SSD 标题栏 / CSD 空白标题栏整窗磁吸选中（`· 整窗`）**、**AT-SPI2（主线程 12ms 预算，深度 ≤ 6）+ 纯 C 像素 UI 元素融合探测**（`src/detect.c`：XY-Cut、圆角/直角几何 L 角、实心对比框与无边框工具栏微图标聚类），支持**自定义形状（`F`：矩形 / 圆角矩形 / 椭圆 / 自由套索）**、**预设尺寸（`Shift+F`）**、双击元素直复制、滚轮与 `[`/`]` 层级步进、`Tab` 探测模式切换、8 控制点调框、`W/A/S/D` 1px 微调、`R` 重复上次选区、延时倒计时与 5 帧快照环（`,` / `.`） |
 | **像素放大镜、取色与智能测距** | 十字辅助线 + **13×13** 最近邻 12× 像素放大镜（`Alt` 开关，网格 + 完整不裁切快捷键底栏），实时 `HEX` / `RGB` / `HSL`（`Shift` 切格式、`C` 复制颜色、`Alt+C` 复制坐标）；**Figma 风格智能像素测距（`D`）**，自动位于工具栏下层并避让徽章遮挡，提供四向边缘射线、T 型端帽及两点青色卡尺（`Δ(dx,dy) · L · θ° · 比例`） |
 | **7 格式导出、`.slna`、美化与 2× 超分** | `PNG`（`libpng`）、**真矢量 `SVG`（`cairo-svg`）**、`JPEG` / `WebP` / `AVIF` / `BMP`（`gdk-pixbuf` + Glycin）、单/多页 `PDF`（`cairo-pdf`）与文件名模板；**非破坏性 `.slna` 侧车二次重编**（`sholuna reedit <png>`，图库 `↻ 重新编辑矢量标注`）；**8 套美化预设（`Shift+B` 切换、`B` 开关）**含圆角 + 三趟高斯阴影、渐变卡片及 **macOS 窗口套壳（红黄绿灯 + 角标水印）**；原生可分离 **Lanczos-3 + 非锐化掩模** 2× 超清放大（192 DPI） |
 | **17+ 矢量标注工具** | **精简主珠光胶囊工具栏（约 678px）** + **双列 `···` 更多浮层**（`进阶标注` / `AI 与效率`，带激活蓝点指示、全胶囊尖角悬停提示、滑动悬停高亮胶囊与 60fps ease-out 滑入淡出微动效），支持 GUI 自定义按钮显隐（`偏好设置 → 截图与美化`，64 位掩码）与上下文二级属性栏（含文字 `− / +` 字号步进器）：选择/移动（`Ctrl+E`/`V`）、矩形/椭圆（`Shift+1`/`1`）、直线（`Shift+2`/`2`）、**折线**、箭头（`Shift+3`/`3`）、**二次贝塞尔曲线箭头（3 个可拖控制点）**、**虚线与双头箭头样式**、自动序号 ①（`Shift+4`/`4`）、平滑画笔（`Shift+5`/`5`）、荧光笔矩形/画笔（`Shift+6`/`6`）、**5 档马赛克/模糊（框选 + 画笔）、正则自动打码与 VLM `AI脱敏`**（`Shift+7`/`7`）、**富样式文字**（字体、字号 `−/+`、粗体、斜体、描边、底色胶囊；`Shift+8`/`8`）、**真局部笔画橡皮擦**（`Shift+9`/`9`）、聚光灯高亮（`Shift+0`/`0`）、局部放大镜标注（`Shift+=`/`M`）、**浮层自定义动作菜单（`⚡` / `Shift+A`）**、`Ctrl+Z/Y`、`Ctrl+Shift+Z` 清空、`Delete`/`BackSpace` |
@@ -96,7 +96,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng zlib sqlite \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # 运行 29/29 内置自动化自测
+make test       # 运行 30/30 内置自动化自测
 make install    # 安装可执行文件、图标与桌面项至 ~/.local
 ```
 
@@ -122,7 +122,7 @@ sholuna copy <路径>            # 智能无损复制（聊天发文件 / 网页
 sholuna copy-file <路径>       # 仅以无损 PNG 文件 URI 写入剪贴板
 sholuna copy-image <路径>      # 仅以无损 PNG 图像字节写入剪贴板
 sholuna --bench                # 运行内置 1080p 性能基准测试套装
-sholuna --self-test            # 运行自动化验证套件（29/29）
+sholuna --self-test            # 运行自动化验证套件（30/30）
 sholuna --version
 ```
 
@@ -157,7 +157,7 @@ sholuna --version
 ```text
 src/
 ├── sholuna.h      # 公共数据结构、配置定义与模块接口 (v5.3.0)
-├── main.c         # Unix-socket IPC 守护进程、CLI 与 --bench/29 项 --self-test 自测
+├── main.c         # Unix-socket IPC 守护进程、CLI 与 --bench/30 项 --self-test 自测
 ├── hotkey.c       # 原生 X11 XGrabKey 快捷键引擎与全屏窗口保护
 ├── theme.c        # 统一深色磨砂 GTK3 CSS、暗色窗口/菜单辅助与快捷悬浮球
 ├── config.c       # 原子写入 INI 配置与多格式历史扫描

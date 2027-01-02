@@ -39,7 +39,7 @@ Other v5.3.0 internals: pre-rendered `bg_dim` veil + selection-level annotation 
 | Module | Capabilities |
 | :--- | :--- |
 | **Native Global Hotkeys** | Built-in X11 `XGrabKey` daemon (`src/hotkey.c`), handles Lock/NumLock masks, conflict detection, live reload & optional fullscreen auto-disable (`_NET_WM_STATE_FULLSCREEN`) |
-| **Hybrid Smart Capture** | MIT-SHM X11 root capture (~52ms launch), override-redirect `GTK_WINDOW_POPUP` + `XGrabKeyboard`, Z-order `_NET_CLIENT_LIST_STACKING` window detection, **AT-SPI2 (`8ms` budget, depth ≤ 6) + pure-C pixel UI element fusion** (`src/detect.c`: XY-Cut, rounded/sharp geometric L-corners, filled contrast boxes & borderless toolbar micro-icon clusters), **custom capture shapes (`F`: Rect / RoundRect / Ellipse / Freehand Lasso)**, **preset sizes (`Shift+F`)**, double-click element instant copy, wheel & `[`/`]` parent/child stepping, `Tab` mode cycle, 8-handle resize, `W/A/S/D` 1px nudge, `R` repeat last region, delayed countdown, 5-frame snapshot ring (`,` / `.`) |
+| **Hybrid Smart Capture** | MIT-SHM X11 root capture (~52ms launch), override-redirect `GTK_WINDOW_POPUP` + `XGrabKeyboard`, Z-order `_NET_CLIENT_LIST_STACKING` window detection with **`_GTK_FRAME_EXTENTS` CSD shadow trimming & `_NET_FRAME_EXTENTS` SSD frame metadata**, **window-edge / SSD-titlebar / blank-CSD-titlebar whole-window magnetic snap (`· 整窗`)**, **AT-SPI2 (`12ms` main-thread budget, depth ≤ 6) + pure-C pixel UI element fusion** (`src/detect.c`: XY-Cut, rounded/sharp geometric L-corners, filled contrast boxes & borderless toolbar micro-icon clusters), **custom capture shapes (`F`: Rect / RoundRect / Ellipse / Freehand Lasso)**, **preset sizes (`Shift+F`)**, double-click element instant copy, wheel & `[`/`]` parent/child stepping, `Tab` mode cycle, 8-handle resize, `W/A/S/D` 1px nudge, `R` repeat last region, delayed countdown, 5-frame snapshot ring (`,` / `.`) |
 | **Magnifier, Color Picker & Smart Pixel Ruler** | Crosshair guide lines + **13×13** nearest-neighbor 12× pixel loupe (`Alt` toggles) with pixel grid & unclipped shortcut footer, live `HEX` / `RGB` / `HSL` (`Shift` cycles, `C` copies color, `Alt+C` copies coordinates), **Figma-style Smart Pixel Ruler (`D`)** with toolbar-aware z-order, 4-way edge rays, T-endcaps & two-point cyan caliper (`Δ(dx,dy) · L · θ° · ratio`) |
 | **7-Format Export, `.slna`, Beautify & 2× Upscale** | `PNG` (`libpng`), **true vector `SVG` (`cairo-svg`)**, `JPEG` / `WebP` / `AVIF` / `BMP` (`gdk-pixbuf` + Glycin), single & multi-page `PDF` (`cairo-pdf`), filename template expansion; **non-destructive `.slna` sidecar re-editing** (`sholuna reedit <png>`, Gallery `↻ 重新编辑矢量标注`); **8 Beautify presets (`Shift+B` cycles, `B` toggles)** incl. rounded corners + 3-pass Gaussian shadow, gradient cards & **macOS window mockup (traffic lights + corner watermark)**; native separable **Lanczos-3 + unsharp mask** 2× crisp upscale (192 DPI) |
 | **17+ Vector Annotations** | **Compact primary pearl pill toolbar (~678px)** + **2-column `···` More popover** (`进阶标注` / `AI 与效率`, glowing active indicator dot, full-pill pointer-notch tooltips, sliding hover pill & 60fps ease-out slide+fade animations), GUI button customization dialog (`Preferences → 截图与美化`, 64-bit mask) & contextual subbars (incl. Text `− / +` font-size steppers): Select/Move (`Ctrl+E`/`V`), Rect/Ellipse (`Shift+1`/`1`), Line (`Shift+2`/`2`), **Polyline**, Arrow (`Shift+3`/`3`), **Quadratic Bézier Curve Arrow (3 draggable handles)**, **dashed stroke & double-arrow styles**, Auto-Number ① (`Shift+4`/`4`), smooth Pen (`Shift+5`/`5`), Highlighter rect/brush (`Shift+6`/`6`), **5-level Mosaic/Blur (box + brush), regex Auto-Mosaic PII & VLM `AI脱敏`** (`Shift+7`/`7`), **rich styled Text** (font, size `−/+`, Bold, Italic, Outline, bg pill; `Shift+8`/`8`), **true partial stroke Eraser** (`Shift+9`/`9`), Spotlight (`Shift+0`/`0`), Magnifier Callout (`Shift+=`/`M`), **Overlay Custom Actions menu (`⚡` / `Shift+A`)**, `Ctrl+Z/Y`, `Ctrl+Shift+Z` Clear All, `Delete`/`BackSpace` |
@@ -98,7 +98,7 @@ sudo pacman -S --needed base-devel pkgconf gtk3 cairo pango libpng zlib sqlite \
 git clone https://github.com/KFCheems/Sholuna.git
 cd Sholuna
 make
-make test       # Runs 29/29 built-in automated self-tests
+make test       # Runs 30/30 built-in automated self-tests
 make install    # Installs binary, icon & desktop entry to ~/.local
 ```
 
@@ -124,7 +124,7 @@ sholuna copy <path>            # Smart lossless copy (chat URI / app PNG)
 sholuna copy-file <path>       # Serve lossless PNG file URI only
 sholuna copy-image <path>      # Serve lossless PNG image bytes only
 sholuna --bench                # Run built-in 1080p performance benchmark suite
-sholuna --self-test            # Run automated verification suite (29/29)
+sholuna --self-test            # Run automated verification suite (30/30)
 sholuna --version
 ```
 
@@ -159,7 +159,7 @@ Inside floating Pin:
 ```text
 src/
 ├── sholuna.h      # Shared types, config struct, module APIs (v5.3.0)
-├── main.c         # Unix-socket IPC daemon, CLI, --bench & 29-part --self-test suite
+├── main.c         # Unix-socket IPC daemon, CLI, --bench & 30-part --self-test suite
 ├── hotkey.c       # Native X11 XGrabKey engine + fullscreen active-window guard
 ├── theme.c        # Unified dark-frosted GTK3 CSS & draggable quick-capture ball
 ├── config.c       # Atomic INI config loader/saver & multi-format history scanner

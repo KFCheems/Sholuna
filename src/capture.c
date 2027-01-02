@@ -282,9 +282,15 @@ static bool rect_clip(Rect *r, Rect bounds) {
     return true;
 }
 
-static void winlist_push(WinRectList *list, Rect r, Rect clip_bounds, int z_group, bool is_child) {
+static void winlist_push_ex(WinRectList *list, Rect r, Rect clip_bounds, int z_group,
+                            bool is_child, int16_t fl, int16_t fr, int16_t ft, int16_t fb) {
     if (list->count >= MAX_WIN_RECTS) return;
+    int orig_x = r.x, orig_y = r.y, orig_w = r.w, orig_h = r.h;
     if (!rect_clip(&r, clip_bounds)) return;
+    if (fl > 0) { int cut = r.x - orig_x; if (cut > 0) fl = (int16_t)(fl > cut ? fl - cut : 0); }
+    if (fr > 0) { int cut = (orig_x + orig_w) - (r.x + r.w); if (cut > 0) fr = (int16_t)(fr > cut ? fr - cut : 0); }
+    if (ft > 0) { int cut = r.y - orig_y; if (cut > 0) ft = (int16_t)(ft > cut ? ft - cut : 0); }
+    if (fb > 0) { int cut = (orig_y + orig_h) - (r.y + r.h); if (cut > 0) fb = (int16_t)(fb > cut ? fb - cut : 0); }
     /* Deduplicate identical rects within the same Z-group */
     for (int i = 0; i < list->count; i++) {
         const WinRectEntry *e = &list->items[i];
@@ -294,10 +300,15 @@ static void winlist_push(WinRectList *list, Rect r, Rect clip_bounds, int z_grou
             return;
         }
     }
-    list->items[list->count].rect = r;
-    list->items[list->count].z_group = z_group;
-    list->items[list->count].is_child = is_child;
-    list->count++;
+    WinRectEntry *ent = &list->items[list->count++];
+    ent->rect = r;
+    ent->z_group = z_group;
+    ent->is_child = is_child;
+    ent->frame_l = fl; ent->frame_r = fr; ent->frame_t = ft; ent->frame_b = fb;
+}
+
+static void winlist_push(WinRectList *list, Rect r, Rect clip_bounds, int z_group, bool is_child) {
+    winlist_push_ex(list, r, clip_bounds, z_group, is_child, 0, 0, 0, 0);
 }
 
 static bool win_get_cardinal_prop(Display *dpy, Window w, Atom prop, unsigned long *out_val) {
@@ -396,7 +407,8 @@ void capture_list_window_rects(WinRectList *list) {
 
     static Display *s_atom_dpy = NULL;
     static Atom atom_stack = None, atom_state = None, atom_hidden = None, atom_type = None;
-    static Atom atom_desktop = None, atom_extents = None, atom_cur_desk = None, atom_win_desk = None;
+    static Atom atom_desktop = None, atom_extents = None, atom_gtk_extents = None;
+    static Atom atom_cur_desk = None, atom_win_desk = None;
     if (s_atom_dpy != dpy) {
         s_atom_dpy = dpy;
         atom_stack = XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
@@ -405,6 +417,7 @@ void capture_list_window_rects(WinRectList *list) {
         atom_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
         atom_desktop = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
         atom_extents = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
+        atom_gtk_extents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
         atom_cur_desk = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
         atom_win_desk = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
     }
@@ -464,16 +477,49 @@ void capture_list_window_rects(WinRectList *list) {
                 XFree(edata);
             }
 
+            int vis_w = attr.width, vis_h = attr.height;
+            /* Trim invisible client-side-decoration shadows declared via _GTK_FRAME_EXTENTS */
+            if (el == 0 && er == 0 && et == 0 && eb == 0) {
+                long gl = 0, gr = 0, gt = 0, gb = 0;
+                unsigned char *gdata = NULL;
+                en = 0; eafter = 0; edata = NULL;
+                g_xerr_flag = 0;
+                if (XGetWindowProperty(dpy, w, atom_gtk_extents, 0, 4, False, XA_CARDINAL,
+                                       &etype, &efmt, &en, &eafter, &gdata) == Success && gdata) {
+                    if (!g_xerr_flag && efmt == 32 && en == 4) {
+                        long *gx = (long *)gdata;
+                        gl = gx[0]; gr = gx[1]; gt = gx[2]; gb = gx[3];
+                    }
+                    XFree(gdata);
+                }
+                if (gl >= 0 && gr >= 0 && gt >= 0 && gb >= 0 &&
+                    gl <= 128 && gr <= 128 && gt <= 128 && gb <= 128 &&
+                    attr.width > gl + gr + 32 && attr.height > gt + gb + 32) {
+                    rx += (int)gl;
+                    ry += (int)gt;
+                    vis_w = attr.width - (int)gl - (int)gr;
+                    vis_h = attr.height - (int)gt - (int)gb;
+                }
+            }
+
+            Rect client = { rx, ry, vis_w, vis_h };
             Rect r = {
                 rx - (int)el,
                 ry - (int)et,
-                attr.width + (int)el + (int)er,
-                attr.height + (int)et + (int)eb
+                vis_w + (int)el + (int)er,
+                vis_h + (int)et + (int)eb
             };
             if (!rect_clip(&r, bounds)) continue;
             int z_group = next_group++;
-            winlist_push(list, r, bounds, z_group, false);
-            collect_child_rects(dpy, w, 1, r, bounds, z_group, list);
+            winlist_push_ex(list, r, bounds, z_group, false,
+                            (int16_t)el, (int16_t)er, (int16_t)et, (int16_t)eb);
+            Rect client_clip = client;
+            if ((el + er >= 4 || et >= 12 || eb >= 4) && rect_clip(&client_clip, r)) {
+                winlist_push(list, client_clip, r, z_group, true);
+            } else {
+                client_clip = r;
+            }
+            collect_child_rects(dpy, w, 1, client_clip, bounds, z_group, list);
         }
         XFree(data);
     }
@@ -486,16 +532,27 @@ void capture_list_window_rects(WinRectList *list) {
 typedef struct {
     Rect rect;
     int64_t area;
+    bool is_top;
 } RectArea;
 
 static int cmp_rect_area(const void *a, const void *b) {
-    int64_t da = ((const RectArea *)a)->area;
-    int64_t db = ((const RectArea *)b)->area;
-    return (da > db) - (da < db);
+    const RectArea *ra = (const RectArea *)a;
+    const RectArea *rb = (const RectArea *)b;
+    if (ra->area != rb->area) return (ra->area > rb->area) - (ra->area < rb->area);
+    /* Equal area: prefer child before parent */
+    return (int)ra->is_top - (int)rb->is_top;
 }
 
-int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
-                                Rect *out_stack, int max_stack) {
+static bool rect_near_equal(const Rect *a, const Rect *b, int tol) {
+    return abs(a->x - b->x) <= tol && abs(a->y - b->y) <= tol &&
+           abs(a->w - b->w) <= tol && abs(a->h - b->h) <= tol;
+}
+
+int capture_get_window_stack_ex(const WinRectList *list, int mx, int my, Rect screen_bounds,
+                                Rect *out_stack, int max_stack,
+                                int *out_default_level, int *out_win_level) {
+    if (out_default_level) *out_default_level = 0;
+    if (out_win_level) *out_win_level = -1;
     if (!out_stack || max_stack <= 0) return 0;
     if (!list || list->count <= 0) {
         out_stack[0] = screen_bounds;
@@ -505,6 +562,7 @@ int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect sc
     /* Step 1: find topmost visible top-level window (minimum z_group) containing (mx, my) */
     int top_group = INT_MAX;
     Rect top_win = screen_bounds;
+    int top_fl = 0, top_fr = 0, top_ft = 0, top_fb = 0;
     bool found_top = false;
     for (int i = 0; i < list->count; i++) {
         const WinRectEntry *e = &list->items[i];
@@ -514,6 +572,8 @@ int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect sc
             if (!found_top || e->z_group < top_group) {
                 top_group = e->z_group;
                 top_win = *r;
+                top_fl = e->frame_l; top_fr = e->frame_r;
+                top_ft = e->frame_t; top_fb = e->frame_b;
                 found_top = true;
             }
         }
@@ -533,29 +593,41 @@ int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect sc
         if (mx >= r->x && mx < r->x + r->w && my >= r->y && my < r->y + r->h) {
             cands[nc].rect = *r;
             cands[nc].area = (int64_t)r->w * (int64_t)r->h;
+            cands[nc].is_top = !e->is_child;
             nc++;
         }
     }
     if (nc == 0) {
         cands[0].rect = top_win;
         cands[0].area = (int64_t)top_win.w * (int64_t)top_win.h;
+        cands[0].is_top = true;
         nc = 1;
     }
 
     qsort(cands, (size_t)nc, sizeof(RectArea), cmp_rect_area);
 
     int out_n = 0;
+    int win_idx = -1;
     for (int i = 0; i < nc && out_n < max_stack; i++) {
         const Rect *r = &cands[i].rect;
         bool dup = false;
+        int dup_idx = -1;
         for (int k = 0; k < out_n; k++) {
-            if (abs(out_stack[k].x - r->x) <= 4 && abs(out_stack[k].y - r->y) <= 4 &&
-                abs(out_stack[k].w - r->w) <= 4 && abs(out_stack[k].h - r->h) <= 4) {
+            if (rect_near_equal(&out_stack[k], r, 4)) {
                 dup = true;
+                dup_idx = k;
                 break;
             }
         }
-        if (!dup) out_stack[out_n++] = *r;
+        if (dup) {
+            if (cands[i].is_top) {
+                out_stack[dup_idx] = top_win;
+                win_idx = dup_idx;
+            }
+            continue;
+        }
+        if (cands[i].is_top) win_idx = out_n;
+        out_stack[out_n++] = *r;
     }
 
     if (out_n < max_stack) {
@@ -565,13 +637,47 @@ int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect sc
             out_stack[out_n++] = screen_bounds;
         }
     }
+
+    /* Step 3: Window-Edge & Titlebar Whole-Window Snap */
+    int def_idx = 0;
+    if (win_idx >= 0 && top_group != INT_MAX) {
+        int dl = mx - top_win.x;
+        int dr = (top_win.x + top_win.w - 1) - mx;
+        int dt = my - top_win.y;
+        int db = (top_win.y + top_win.h - 1) - my;
+        bool is_normal = (top_win.w >= 180 && top_win.h >= 120);
+        int edge = is_normal ? 10 : 3;
+        int el_z = (top_fl > 0 && top_fl + 4 > edge) ? (top_fl + 4) : edge;
+        int er_z = (top_fr > 0 && top_fr + 4 > edge) ? (top_fr + 4) : edge;
+        int eb_z = (top_fb > 0 && top_fb + 4 > edge) ? (top_fb + 4) : edge;
+        int et_z = (top_ft > edge) ? top_ft : edge;
+        bool on_rail = (dl < el_z || dr < er_z || db < eb_z || dt < et_z);
+        bool on_csd_titlebar = false;
+        if (!on_rail && is_normal && top_ft == 0 && dt < 40 && win_idx > 0) {
+            /* Keep compact titlebar buttons/icons selectable; blank titlebar selects whole window */
+            if (!(out_stack[0].w <= 240 && out_stack[0].h <= 46)) on_csd_titlebar = true;
+        }
+        if (on_rail || on_csd_titlebar) def_idx = win_idx;
+    }
+
+    if (out_default_level) *out_default_level = def_idx;
+    if (out_win_level) *out_win_level = win_idx;
     return out_n;
 }
 
+int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
+                                Rect *out_stack, int max_stack) {
+    return capture_get_window_stack_ex(list, mx, my, screen_bounds, out_stack, max_stack, NULL, NULL);
+}
+
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds) {
-    Rect stack[4];
-    int n = capture_get_window_stack_at(list, mx, my, screen_bounds, stack, 4);
-    return n > 0 ? stack[0] : screen_bounds;
+    Rect stack[32];
+    int def_lvl = 0;
+    int n = capture_get_window_stack_ex(list, mx, my, screen_bounds, stack, 32, &def_lvl, NULL);
+    if (n <= 0) return screen_bounds;
+    if (def_lvl < 0) def_lvl = 0;
+    if (def_lvl >= n) def_lvl = n - 1;
+    return stack[def_lvl];
 }
 
 /* ---- Snapshot History Ring (0 MB idle RAM, stored in $XDG_RUNTIME_DIR/sholuna-snaps/) ---- */

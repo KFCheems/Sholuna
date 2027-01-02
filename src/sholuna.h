@@ -241,6 +241,7 @@ typedef struct {
     Rect rect;
     int z_group;   /* 0 = topmost visible top-level window, increasing downward */
     bool is_child; /* true for child subwindow belonging to z_group */
+    int16_t frame_l, frame_r, frame_t, frame_b; /* SSD WM frame extents (0 for CSD/children) */
 } WinRectEntry;
 
 typedef struct {
@@ -368,6 +369,9 @@ void capture_list_window_rects(WinRectList *list);
 Rect capture_find_window_at(const WinRectList *list, int mx, int my, Rect screen_bounds);
 int capture_get_window_stack_at(const WinRectList *list, int mx, int my, Rect screen_bounds,
                                 Rect *out_stack, int max_stack);
+int capture_get_window_stack_ex(const WinRectList *list, int mx, int my, Rect screen_bounds,
+                                Rect *out_stack, int max_stack,
+                                int *out_default_level, int *out_win_level);
 void detect_ui_regions_on_surface(cairo_surface_t *surf, WinRectList *list);
 int detect_atspi_regions(WinRectList *list);
 Display *capture_xdisplay(void);

@@ -112,6 +112,8 @@ typedef struct {
     Rect hover_stack[32];
     int hover_stack_count;
     int hover_level;
+    int hover_default_level;
+    int hover_win_level;
     int mx, my;
     int press_x, press_y;
     int last_mx, last_my;
@@ -426,6 +428,7 @@ static void format_color(int r, int g, int b, ColorFormat fmt, char *buf, size_t
 
 static void overlay_rebuild_bg_dim(void);
 static void update_hover_region(int mx, int my, bool preserve_level);
+static void overlay_ensure_anim(void);
 
 /* ---- Async pixel UI detection (overlay shows instantly, rects refine later) ---- */
 typedef struct {
@@ -438,7 +441,12 @@ static gboolean on_detect_done_idle(gpointer data) {
     DetectJob *job = (DetectJob *)data;
     if (g_app.overlay_active && job->gen == g_ov.overlay_gen) {
         g_ov.win_rects = *job->list;
-        if (!g_ov.has_sel && g_ov.area) update_hover_region(g_ov.mx, g_ov.my, false);
+        /* Run AT-SPI2 on the main thread after pixel detection so libatspi never mutates UI off-thread */
+        detect_atspi_regions(&g_ov.win_rects);
+        if (!g_ov.has_sel && g_ov.area) {
+            update_hover_region(g_ov.mx, g_ov.my, false);
+            overlay_ensure_anim();
+        }
         if (g_ov.area) gtk_widget_queue_draw(g_ov.area);
     }
     if (job->surf) cairo_surface_destroy(job->surf);
@@ -827,7 +835,7 @@ static gboolean overlay_anim_tick(gpointer d) {
             g_ov.anim_hw = g_ov.hover_win.w; g_ov.anim_hh = g_ov.hover_win.h;
             g_ov.anim_hover_init = true;
         } else {
-            double k = 0.34;
+            double k = 0.48;
             double dx = g_ov.hover_win.x - g_ov.anim_hx, dy = g_ov.hover_win.y - g_ov.anim_hy;
             double dw = g_ov.hover_win.w - g_ov.anim_hw, dh = g_ov.hover_win.h - g_ov.anim_hh;
             if (fabs(dx) > 0.4 || fabs(dy) > 0.4 || fabs(dw) > 0.4 || fabs(dh) > 0.4) {
@@ -2477,11 +2485,20 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
         const char *shp = (g_ov.sel_shape == SEL_SHAPE_ROUND_RECT) ? " · 圆角" :
                           (g_ov.sel_shape == SEL_SHAPE_ELLIPSE) ? " · 椭圆" :
                           (g_ov.sel_shape == SEL_SHAPE_FREEHAND) ? " · 套索" : "";
-        snprintf(dim, sizeof(dim), "%d × %d%s%s%s%s%s", active.w, active.h, shp,
+        const char *scope = "";
+        if (!g_ov.has_sel) {
+            if (g_ov.window_only_mode ||
+                (g_ov.hover_win_level >= 0 && g_ov.hover_level == g_ov.hover_win_level)) {
+                scope = " · 整窗";
+            } else if (active.x == g_ov.screen_bounds.x && active.y == g_ov.screen_bounds.y &&
+                       active.w == g_ov.screen_bounds.w && active.h == g_ov.screen_bounds.h) {
+                scope = " · 全屏";
+            }
+        }
+        snprintf(dim, sizeof(dim), "%d × %d%s%s%s%s%s", active.w, active.h, scope, shp,
                  g_ov.beautify ? " · " : "",
                  g_ov.beautify ? beautify_preset_name(g_ov.beautify_preset) : "",
-                 g_ov.upscale_2x ? " · 2×" : "",
-                 "");
+                 g_ov.upscale_2x ? " · 2×" : "");
         PangoLayout *lo = pango_cairo_create_layout(cr);
         PangoFontDescription *fd = ov_font(OVF_MONO_B9);
         pango_layout_set_font_description(lo, fd);
@@ -3054,6 +3071,8 @@ static void update_hover_region(int mx, int my, bool preserve_level) {
         g_ov.hover_win = (Rect){0};
         g_ov.hover_stack_count = 0;
         g_ov.hover_level = 0;
+        g_ov.hover_default_level = 0;
+        g_ov.hover_win_level = -1;
         return;
     }
     if (g_ov.window_only_mode) {
@@ -3061,22 +3080,31 @@ static void update_hover_region(int mx, int my, bool preserve_level) {
         g_ov.hover_stack[0] = g_ov.hover_win;
         g_ov.hover_stack_count = 1;
         g_ov.hover_level = 0;
+        g_ov.hover_default_level = 0;
+        g_ov.hover_win_level = 0;
+        overlay_ensure_anim();
         return;
     }
     Rect new_stack[32];
-    int n = capture_get_window_stack_at(&g_ov.win_rects, mx, my, g_ov.screen_bounds, new_stack, 32);
+    int def_lvl = 0, win_lvl = -1;
+    int n = capture_get_window_stack_ex(&g_ov.win_rects, mx, my, g_ov.screen_bounds,
+                                        new_stack, 32, &def_lvl, &win_lvl);
     bool keep = preserve_level;
     if (!keep && g_ov.hover_stack_count > 0 && n > 0 &&
         g_ov.hover_stack[0].x == new_stack[0].x && g_ov.hover_stack[0].y == new_stack[0].y &&
-        g_ov.hover_stack[0].w == new_stack[0].w && g_ov.hover_stack[0].h == new_stack[0].h) {
+        g_ov.hover_stack[0].w == new_stack[0].w && g_ov.hover_stack[0].h == new_stack[0].h &&
+        def_lvl == g_ov.hover_default_level) {
         keep = true;
     }
     for (int i = 0; i < n; i++) g_ov.hover_stack[i] = new_stack[i];
     g_ov.hover_stack_count = n;
-    if (!keep) g_ov.hover_level = 0;
+    g_ov.hover_default_level = def_lvl;
+    g_ov.hover_win_level = win_lvl;
+    if (!keep) g_ov.hover_level = def_lvl;
     else if (g_ov.hover_level >= n) g_ov.hover_level = n - 1;
     else if (g_ov.hover_level < 0) g_ov.hover_level = 0;
     g_ov.hover_win = n > 0 ? g_ov.hover_stack[g_ov.hover_level] : g_ov.screen_bounds;
+    overlay_ensure_anim();
 }
 
 static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
@@ -3236,6 +3264,7 @@ static gboolean on_scroll(GtkWidget *w, GdkEventScroll *ev, gpointer data) {
             if (g_ov.hover_level > 0) g_ov.hover_level--;
         }
         g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
+        overlay_ensure_anim();
         gtk_widget_queue_draw(g_ov.area);
         return TRUE;
     }
@@ -3323,11 +3352,13 @@ static gboolean on_key_press(GtkWidget *w, GdkEventKey *ev, gpointer data) {
         if (kv == GDK_KEY_bracketright && !g_ov.win_detect_disabled && !g_ov.window_only_mode && g_ov.hover_stack_count > 1) {
             if (g_ov.hover_level < g_ov.hover_stack_count - 1) g_ov.hover_level++;
             g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
+            overlay_ensure_anim();
             gtk_widget_queue_draw(g_ov.area); return TRUE;
         }
         if (kv == GDK_KEY_bracketleft && !g_ov.win_detect_disabled && !g_ov.window_only_mode && g_ov.hover_stack_count > 1) {
             if (g_ov.hover_level > 0) g_ov.hover_level--;
             g_ov.hover_win = g_ov.hover_stack[g_ov.hover_level];
+            overlay_ensure_anim();
             gtk_widget_queue_draw(g_ov.area); return TRUE;
         }
         if (kv == GDK_KEY_r || kv == GDK_KEY_R) {
